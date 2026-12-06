@@ -1,6 +1,6 @@
 [project]
 name = "kcircle"
-version = "0.3.1"
+version = "0.3.2"
 description = "Circle to Search for KDE Plasma on Wayland"
 readme = "README.md"
 requires-python = ">=3.11"
