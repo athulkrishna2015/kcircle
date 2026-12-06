@@ -1035,6 +1035,19 @@ def test_overlay_is_truly_fullscreen():
     raw = open("kcircle.py").read()
     check("showFullScreen()" in raw,
           "the capture path shows the overlay fullscreen")
+    # NormCap is installed on this machine and its overlay really does cover
+    # the panel. Its trick is to show() a Wayland window *before* asking for
+    # fullscreen. Calling showFullScreen() on a never-shown window makes KWin
+    # fullscreen it inside the work area, exposing the live taskbar beneath
+    # the frozen one. This was verified on a real session, not just offscreen.
+    on_captured = raw[raw.index("def on_captured(shot_path)"):
+                      raw.index("def show_panel(shot_path")]
+    check(on_captured.index("ov.show()") < on_captured.index("ov.showFullScreen()"),
+          "on Wayland the overlay is shown before going fullscreen")
+    check("CustomizeWindowHint" in raw,
+          "the frameless flags match the overlay that works on this desktop")
+    check("setFocus()" in on_captured,
+          "the overlay takes focus after the fullscreen request")
     check("KCIRCLE_NO_FULLSCREEN" in raw,
           "a compositor that mishandles fullscreen can opt out")
     check("BypassWindowManagerHint" in raw,

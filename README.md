@@ -165,9 +165,21 @@ cannot fix that because Wayland compositors ignore it; on Wayland the overlay
 now leaves that flag off so it remains a normal fullscreen toplevel. On X11,
 where the hint does work, it is still used.
 
+The missing piece was the **order of the calls**. The first fullscreen attempt
+produced a window that reported itself correctly — 1600×900 at 0,0, with
+fullscreen state and Qt reporting the whole screen as available — yet the
+panel still sat on top of it. NormCap, which is installed here and whose
+overlay does cover the panel, shows the window *before* requesting fullscreen
+on Wayland. Calling `showFullScreen()` on a never-shown window makes KWin
+fullscreen it inside the work area; showing it first and then fullscreening it
+covers the panel. This was confirmed on a real Wayland session, not offscreen —
+the offscreen matrix could not have caught it.
+
 The overlay is still pinned with `setFixedSize()` to the whole virtual
 desktop, so fullscreen does not shrink it to the primary monitor or leave a
-strip uncovered on a scaled display.
+strip uncovered on a scaled display. Debug logging records the resulting
+geometry and the screen's available geometry, which is how the stacking
+problem was told apart from a sizing one.
 
 ## Tap and scribble
 
@@ -584,7 +596,7 @@ hand and see that icon, add the line.
 
 ## Tests
 
-A local matrix of 299 checks covers every scope, shape and user-agent
+A local matrix of 302 checks covers every scope, shape and user-agent
 combination, and asserts the invariants that have actually broken:
 
 - a selection never uploads the whole screenshot, and the visual tab never

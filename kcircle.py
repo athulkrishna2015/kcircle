@@ -902,6 +902,7 @@ class SelectionOverlay(QWidget):
         # surface is drawn above everything. Set KCIRCLE_NO_BYPASS_WM=1 to opt
         # out if it misbehaves on a given setup.
         flags = (Qt.WindowType.FramelessWindowHint
+                 | Qt.WindowType.CustomizeWindowHint
                  | Qt.WindowType.WindowStaysOnTopHint)
         # KWin keeps panels and docks on their own top layer, which a plain
         # always-on-top window cannot rise above on X11, so the real panel
@@ -3095,11 +3096,27 @@ def main():
             # BypassWindowManagerHint is ignored by Wayland compositors, so it
             # cannot do this job there.
             if os.environ.get("KCIRCLE_NO_FULLSCREEN") != "1":
+                # NormCap's order, learned from a tool that actually covers
+                # the panel on this desktop: on Wayland a window that has
+                # never been shown must be shown first. Calling
+                # showFullScreen() on a hidden window makes KWin fullscreen it
+                # inside the work area, leaving the live taskbar exposed
+                # under the frozen one.
+                ov.show()
                 ov.showFullScreen()
             else:
                 ov.show()
             ov.raise_()
             ov.activateWindow()
+            ov.setFocus()
+            if logg:
+                scr = ov.screen()
+                logg.info("overlay shown: %dx%d at %d,%d state=%s "
+                          "screen=%s avail=%s",
+                          ov.width(), ov.height(), ov.x(), ov.y(),
+                          ov.windowState(),
+                          scr.geometry() if scr else None,
+                          scr.availableGeometry() if scr else None)
             if scope != "select":
                 state["overlay"] = None
                 ov.close()
