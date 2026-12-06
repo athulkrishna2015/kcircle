@@ -1011,6 +1011,13 @@ class SelectionOverlay(QWidget):
         self.glow = GlowTrail()
         self._glow_timer = QTimer(self)
         self._glow_timer.timeout.connect(self._glow_tick)
+        # A second, identical trail rendered around whichever detected object
+        # is under the cursor. Painted into the same QPainter rather than as a
+        # child widget, so it sits on top without covering the screenshot.
+        self.hover_glow = GlowTrail()
+        self._hover = None
+        self._hover_timer = QTimer(self)
+        self._hover_timer.timeout.connect(self._hover_tick)
         self._hint = hint
 
     def set_shot(self, shot_path: str):
@@ -1045,6 +1052,46 @@ class SelectionOverlay(QWidget):
     def _glow_tick(self):
         self.glow.t = (self.glow.t + 0.022) % 1.0
         self.update()
+
+    def _hover_tick(self):
+        self.hover_glow.t = (self.hover_glow.t + 0.022) % 1.0
+        self.update()
+
+    # hover -------------------------------------------------------------
+    def _update_hover(self, pos):
+        """Glow whichever detected object is under the cursor.
+
+        Only meaningful before anything is drawn, when a click would select
+        that object. The same GlowTrail as the stroke, so hovering and drawing
+        read as one animation rather than two different highlights.
+        """
+        obj = None
+        if (not self.origin and self._show_objects and self.snap
+                and self.objects):
+            w = max(1, self.width())
+            h = max(1, self.height())
+            obj = self.object_at(pos.x() / w, pos.y() / h)
+        self._set_hover(obj, pos)
+
+    def _set_hover(self, obj, pos=None):
+        self._hover = obj
+        if obj is None:
+            self.hover_glow.drawing = False
+            self._hover_timer.stop()
+            self.update()
+            return
+        if pos is not None:
+            self.hover_glow.spark = QPointF(pos)
+        self.hover_glow.drawing = True
+        w, h = max(1, self.width()), max(1, self.height())
+        x1, y1, x2, y2 = obj.rect
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(x1 * w, y1 * h,
+                                   (x2 - x1) * w, (y2 - y1) * h), 4, 4)
+        self.hover_glow.path = path
+        self.update()
+        if not self._hover_timer.isActive():
+            self._hover_timer.start(16)   # ~60fps, same as the stroke glow
 
     # tap targets -------------------------------------------------------
     def _on_objects(self, boxes):
@@ -1183,6 +1230,8 @@ class SelectionOverlay(QWidget):
             p.setPen(pen)
             p.setBrush(Qt.BrushStyle.NoBrush)
             for box in self.objects:
+                if box is self._hover:
+                    continue                     # the glow stands in for it
                 r = QRectF(box.rect[0] * self.width(), box.rect[1] * self.height(),
                            (box.rect[2] - box.rect[0]) * self.width(),
                            (box.rect[3] - box.rect[1]) * self.height())
@@ -1195,6 +1244,8 @@ class SelectionOverlay(QWidget):
             p.restore()
 
         self.glow.paint(p)
+        if self._hover is not None and self.hover_glow.drawing:
+            self.hover_glow.paint(p)
         p.end()
 
     def _shape(self):
@@ -1245,6 +1296,7 @@ class SelectionOverlay(QWidget):
         self.update()
 
     def mouseMoveEvent(self, e):
+        self._update_hover(e.position().toPoint())
         if self.origin is None:
             return
         # Re-resolve the mode on every move: the README promises Shift/Alt
@@ -1265,6 +1317,10 @@ class SelectionOverlay(QWidget):
             self.path = []
             self.glow.path = self._shape() or QPainterPath()
         self.update()
+
+    def leaveEvent(self, e):
+        self._set_hover(None)
+        super().leaveEvent(e)
 
     def mouseReleaseEvent(self, e):
         if self.origin is None:
@@ -3234,13 +3290,11 @@ def main():
             ov.close()
             if QSystemTrayIcon.isSystemTrayAvailable():
                 tray.show()
-            if state["panel"] is not None:
-                state["panel"].show()
-                state["panel"].raise_()
-            else:
-                # Keep the process and tray resident even if the first capture
-                # is cancelled before a results panel exists.
-                return
+            # Cancelling before a selection does not bring the search window
+            # back. The panel is hidden for the capture; a cancelled capture
+            # has no new result to show, and re-raising a previous result would
+            # be noise. The user can restore it from the tray if they want it.
+            return
 
         ov.picked.connect(on_pick)
         ov.copyOnly.connect(on_copy_only)

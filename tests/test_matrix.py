@@ -18,7 +18,7 @@ import shutil
 import sys
 import tempfile
 
-from PyQt6.QtCore import QEvent, QPointF, Qt, QUrl
+from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt, QUrl
 from PyQt6.QtGui import QMouseEvent
 from PyQt6.QtWidgets import QApplication
 
@@ -1002,6 +1002,69 @@ def test_tray_click_restores_session():
           "the tooltip points to the context menu")
 
 
+def test_hover_glows_detected_object():
+    print("\n== hovering a detected object glows it ==")
+    # Recognised cells used to get a flat 1px box. They now render with the
+    # same GlowTrail animation as the stroke - soft halo, bright core, comet
+    # tail sweeping around the outline, spark following the cursor.
+    from PyQt6.QtGui import QImage, QPainter
+
+    def render(ov, w=400, h=400):
+        out = QImage(w, h, QImage.Format.Format_ARGB32)
+        out.fill(Qt.GlobalColor.transparent)
+        p = QPainter(out)
+        ov.render(p)
+        p.end()
+        return out
+
+    ov = k.SelectionOverlay("/tmp/opencode/kcircle-overlay.png")
+    ov.resize(400, 400)
+    ov.show()
+    QApplication.processEvents()      # let the scanner finish first
+    box = k.ObjectBox((0.3, 0.3, 0.6, 0.6), 0.9, "region")
+    ov.objects = [box]
+    ov._show_objects = True
+    ov.snap = True
+
+    w = ov.width() or 400
+    h = ov.height() or 400
+    inside = QPoint(int(0.45 * w), int(0.45 * h))     # inside the cell
+
+    base = render(ov, w, h)
+    ov._update_hover(inside)
+    check(ov._hover is box, "the object under the cursor is found")
+    check(ov.hover_glow.drawing, "the hover glow is active")
+    check(ov.hover_glow.path.length() > 0,
+          "the glow traces the object's rounded outline")
+    check(ov._hover_timer.isActive(), "the animation is ticking")
+
+    # a second render must differ: the comet tail advances with t
+    hovered = render(ov, w, h)
+    changed = sum(1 for y in range(400) for x in range(400)
+                  if hovered.pixel(x, y) != base.pixel(x, y))
+    check(changed > 100, f"the glow is actually painted ({changed}px differ)")
+    ov._hover_tick()
+    QApplication.processEvents()
+    later = render(ov, w, h)
+    check(sum(1 for y in range(h) for x in range(w)
+              if later.pixel(x, y) != hovered.pixel(x, y)) > 0,
+          "the animation advances between frames")
+
+    # leaving clears it; a point in empty space selects nothing
+    ov.leaveEvent(None)
+    check(ov._hover is None and not ov.hover_glow.drawing,
+          "leaving the window clears the hover")
+    ov._update_hover(QPoint(max(1, int(0.05*w)), max(1, int(0.05*h))))
+    check(ov._hover is None, "nothing glows in empty space")
+
+    # and not while drawing
+    ov._update_hover(inside)
+    ov.origin = QPoint(int(0.2*w), int(0.2*h))
+    ov._update_hover(inside)
+    check(ov._hover is None, "no hover highlighting while a stroke is drawn")
+    ov.close()
+
+
 def test_escape_cancels_without_quitting():
     print("\n== Escape cancels a search without quitting ==")
     raw = open("kcircle.py").read()
@@ -1014,6 +1077,8 @@ def test_escape_cancels_without_quitting():
           "cancellation keeps the tray icon visible")
     check("app.quit()" not in handler,
           "cancelling a search never quits the resident app")
+    check('state["panel"].show()' not in handler,
+          "a cancelled capture does not bring the search window back")
 
 
 def test_overlay_is_truly_fullscreen():
@@ -1451,6 +1516,7 @@ def main():
     test_capture_is_backgrounded()
     test_overlay_is_truly_fullscreen()
     test_tray_click_restores_session()
+    test_hover_glows_detected_object()
     test_escape_cancels_without_quitting()
     test_super_copies_without_opening_the_panel()
     test_copy_only_never_opens_a_panel()

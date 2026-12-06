@@ -74,6 +74,11 @@ as a browser would render it.
   objects on it are outlined. A single click selects whatever is under the
   cursor — the same gesture as Circle to Search, where you tap the boots and
   scribble the bag.
+- **Hover highlight.** As the cursor moves over a recognised cell it glows —
+  the same animation as the selection stroke itself (soft halo, bright core, a
+  comet tail sweeping its outline, a spark riding the cursor), in place of the
+  flat outline. It reads the same render path, so hovering and drawing are one
+  continuous effect, and it stops while you are drawing.
 - **Scribble to search.** Draw a loose loop around one thing and it snaps to
   that thing. A big deliberate lasso is always honoured exactly as drawn.
 - **Free-form by default.** Circling by hand is what Circle to Search is named
@@ -624,7 +629,7 @@ hand and see that icon, add the line.
 
 ## Tests
 
-A local matrix of 302 checks covers every scope, shape and user-agent
+A local matrix of 312 checks covers every scope, shape and user-agent
 combination, and asserts the invariants that have actually broken:
 
 - a selection never uploads the whole screenshot, and the visual tab never
