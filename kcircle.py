@@ -2960,6 +2960,15 @@ def _tray_icon():
 
 def main():
     global logg, HAVE_WEBENGINE
+    # The bash launcher did this, but a pip-installed console script does not
+    # go through it. Qt reads the platform once, at QApplication construction,
+    # so it has to be set before anything below creates one. Keeping it here
+    # means both install routes share the same coordinate system: spectacle
+    # captures device pixels while Qt reports logical ones, and under XWayland
+    # the two disagree.
+    if (not os.environ.get("QT_QPA_PLATFORM")
+            and os.environ.get("WAYLAND_DISPLAY")):
+        os.environ["QT_QPA_PLATFORM"] = "wayland"
     logg = setup_logging()
     translate_to = os.environ.get("KCIRCLE_TRANSLATE") or None
 

@@ -391,11 +391,39 @@ uv pip install -r requirements.txt
 
 `./kcircle` is a thin launcher that execs the checkout's own `.venv`.
 
-There are no binary releases and no packages. An AppImage was attempted and
-removed: bundling PyQt6 and QtWebEngine into one file is a packaging project
-of its own, and shipping an image whose launcher called the system `python3`
-would have produced something that could not import PyQt6 on any machine. A
-clone and `uv run` is the honest answer for a Wayland desktop app.
+There are no binary releases. Install it with `pip` or `uv`, or from the AUR:
+
+```bash
+# pip / uv - installs the kcircle command, desktop entry and icon
+uv tool install kcircle        # or: pipx install kcircle / pip install --user kcircle
+
+# Arch / Manjaro
+yay -S kcircle
+```
+
+Building locally works the same way: `uv build` produces a wheel and sdist in
+`dist/`. The wheel carries the desktop entry and icon as shared data, so they
+land in `~/.local/share` (or `$prefix/share`) rather than being lost inside
+site-packages.
+
+### Releases and publishing
+
+Pushing a `v*` tag runs `.github/workflows/publish.yml`:
+
+1. `uv build` makes an sdist and wheel, with a `SHA256SUMS.txt`.
+2. A GitHub release is created with both, plus a generated AUR `PKGBUILD`
+   and `.SRCINFO` carrying the real checksum of the tagged source tarball.
+3. If `AUR_SSH_PRIVATE_KEY` is set, the regenerated files are committed to
+   `athulkrishna2015/aur`, whose own workflow pushes them to
+   aur.archlinux.org. Without the key, the AUR job skips quietly and the
+   release assets are still there to submit by hand.
+4. PyPI publishing uses OIDC trusted publishing — no token in GitHub. It is
+   gated on the repository variable `PYPI_ENABLED=true`, because the PyPI
+   project must first exist and list this repository, the `publish.yml`
+   workflow and the `pypi` environment as a trusted publisher.
+
+The AUR templates live in `packaging/aur/`; the submitted files are kept in
+the separate `aur/` repository, not duplicated here.
 
 ### Dependencies
 

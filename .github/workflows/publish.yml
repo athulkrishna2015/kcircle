@@ -1,0 +1,139 @@
+name: Publish
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build distributions and AUR files
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      sha: ${{ steps.meta.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Checksum the GitHub source tarball
+        id: meta
+        run: |
+          set -euo pipefail
+          ver="${GITHUB_REF_NAME#v}"
+          url="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/v${ver}.tar.gz"
+          curl -fsSL "$url" -o /tmp/kcircle-source.tar.gz
+          sha="$(sha256sum /tmp/kcircle-source.tar.gz | cut -d' ' -f1)"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Generate AUR package files
+        run: |
+          set -euo pipefail
+          mkdir -p aur-out
+          for pair in 'PKGBUILD:PKGBUILD' 'SRCINFO:.SRCINFO'; do
+            src="${pair%%:*}"
+            dst="${pair#*:}"
+            sed -e 's/@VER@/'"${{ steps.meta.outputs.version }}"'/g' \
+                -e 's/@SHA@/'"${{ steps.meta.outputs.sha }}"'/g' \
+                "packaging/aur/$src.in" > "aur-out/$dst"
+          done
+          if grep -qE '@(VER|SHA)@' aur-out/PKGBUILD aur-out/.SRCINFO; then
+            echo '::error::unsubstituted template placeholder' >&2
+            exit 1
+          fi
+
+      - name: Build checksum manifest
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*
+            aur-out/*
+          generate_release_notes: true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distributions
+          path: dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aur-files
+          path: aur-out/
+
+  pypi-publish:
+    name: Publish to PyPI
+    needs: build
+    runs-on: ubuntu-latest
+    # Stays off until the PyPI project exists and lists this repository and
+    # workflow as a trusted publisher. Set PYPI_ENABLED=true afterwards.
+    if: vars.PYPI_ENABLED == 'true'
+    # Trusted publishing: no token is stored in GitHub. The PyPI project must
+    # list this repository, workflow and environment as a trusted publisher.
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: distributions
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  aur-publish:
+    name: Update AUR package definitions
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      # Secrets cannot be referenced in a job-level if: expression. Test it
+      # in a step instead, and guard every step that needs the key.
+      - name: Check for the AUR key
+        id: aur_key
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -n "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo 'available=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'AUR_SSH_PRIVATE_KEY is not set; skipping' >&2
+          fi
+      - uses: actions/checkout@v4
+        if: steps.aur_key.outputs.available == 'true'
+        with:
+          repository: athulkrishna2015/aur
+          ssh-key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          path: aur-repo
+      - uses: actions/download-artifact@v4
+        if: steps.aur_key.outputs.available == 'true'
+        with:
+          name: aur-files
+          path: aur-files
+      - name: Install regenerated PKGBUILD and .SRCINFO
+        if: steps.aur_key.outputs.available == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p aur-repo/kcircle
+          cp aur-files/PKGBUILD aur-repo/kcircle/PKGBUILD
+          cp aur-files/.SRCINFO aur-repo/kcircle/.SRCINFO
+          cd aur-repo
+          git config user.name 'github-actions'
+          git config user.email 'actions@github.com'
+          git add kcircle
+          if git diff --cached --quiet; then
+            echo 'AUR files already up to date'
+          else
+            git commit -m 'kcircle: update to ${{ needs.build.outputs.version }}'
+            git push
+          fi
