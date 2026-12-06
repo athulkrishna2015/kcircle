@@ -48,6 +48,9 @@ jobs:
             echo '::error::unsubstituted template placeholder' >&2
             exit 1
           fi
+          # GitHub renames leading-dot release assets to default.<name>; a
+          # non-dot alias keeps a usable file for anyone submitting by hand.
+          cp aur-out/.SRCINFO aur-out/SRCINFO
 
       - name: Build checksum manifest
         run: |
@@ -67,6 +70,7 @@ jobs:
             dist/SHA256SUMS.txt
             aur-out/PKGBUILD
             aur-out/.SRCINFO
+            aur-out/SRCINFO
           generate_release_notes: true
 
       - uses: actions/upload-artifact@v4
