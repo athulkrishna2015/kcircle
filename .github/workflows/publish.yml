@@ -55,9 +55,11 @@ jobs:
       - name: Build checksum manifest
         run: |
           set -euo pipefail
-          cd dist
-          sha256sum * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          # Write OUTSIDE dist/: pypa/gh-action-pypi-publish scans the whole
+          # packages-dir and rejects anything that is not a wheel or sdist,
+          # which failed on SHA256SUMS.txt.
+          sha256sum dist/* > "${GITHUB_WORKSPACE}/SHA256SUMS.txt"
+          cat "${GITHUB_WORKSPACE}/SHA256SUMS.txt"
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
@@ -67,7 +69,7 @@ jobs:
           files: |
             dist/*.whl
             dist/*.tar.gz
-            dist/SHA256SUMS.txt
+            SHA256SUMS.txt
             aur-out/PKGBUILD
             aur-out/.SRCINFO
             aur-out/SRCINFO
