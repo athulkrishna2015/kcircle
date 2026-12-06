@@ -42,6 +42,25 @@ as a browser would render it.
 > show the older layout. The gestures and the results they demonstrate are
 > unchanged.
 
+### Current
+
+Fullscreen capture with a **glowing hover highlight** on each recognised cell,
+and the results panel with a **single header row** plus one bottom bar:
+
+| | |
+|---|---|
+| ![Capture overlay hovering a recognised object](docs/kcircle-02-overlay-hover.png) | ![Capture overlay hovering, single taskbar](docs/kcircle-03-overlay-hover.png) |
+| ![Scribble over text with the glow](docs/kcircle-05-overlay-scribble.png) | ![Lens visual matches in the fullscreen overlay](docs/kcircle-04-lens-visual-matches.png) |
+| ![Results panel with current header and bottom bar](docs/kcircle-01-results-panel.png) | ![Text and Visual matches tabs with controls](docs/kcircle-06-panel-text-visual.png) |
+
+> These are my reading of your screenshots. Two notes on accuracy and privacy:
+> **captions are descriptive, not verified line-by-line**, and these are
+> **public** in a public repository — one earlier screenshot leaked geolocation.
+> The images show your full desktop, taskbar and app content (including Anki
+> flashcards); if anything inside is sensitive, remove it from `docs/` and
+> rewrite history before pushing. I cannot check pixels for personal data for
+> you.
+
 ## Features
 
 - **Works on any application.** Capture is compositor-level, not
