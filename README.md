@@ -14,43 +14,30 @@ results land in a compact always-on-top panel.
 
 ## Screenshots
 
-**Free-form lasso** — the default gesture. Draw a shape around anything; the
-crop is masked to your stroke and trimmed tight, so Lens sees what you circled
-rather than the screen around it.
-
-![Free-form lasso around a desktop wallpaper](docs/freeform-lasso.png)
-
-**Tap or scribble** — a short stroke is not a mistake. Point at something and
-click to search that object, or scribble over a run of text and it is read
-directly. Either way the region is found by layout analysis of the frozen
-frame: no model, no extra dependency.
-
-![Tap-to-search detecting an object in a browser window](docs/scribble-detect.png)
-
-**Text** — server-side OCR through Google's own endpoint, so every script and
-font works and your CPU stays idle. Selectable, and copied to the clipboard
-automatically if you ask for it.
-
-![The Text tab with recognised text and a thumbnail](docs/text-tab.png)
-
-**Visual matches** — the full Lens result set in an embedded view, left exactly
-as a browser would render it.
-
-![Visual matches with an AI Overview](docs/visual-matches.png)
-
-> These predate the navigation bar and the two-row header, so their toolbars
-> show the older layout. The gestures and the results they demonstrate are
-> unchanged.
-
-### Current
-
 Fullscreen capture with a **glowing hover highlight** on each recognised cell,
-and the results panel with a **single header row** plus one bottom bar:
+and the results panel with a **single header row** plus one bottom bar.
+
+**Free-form lasso / hover.** Draw a shape around anything; the crop is masked
+to your stroke and trimmed tight. As the cursor moves over a recognised object
+it glows with the same animation as the selection.
 
 | | |
 |---|---|
 | ![Capture overlay hovering a recognised object](docs/kcircle-02-overlay-hover.png) | ![Capture overlay hovering, single taskbar](docs/kcircle-03-overlay-hover.png) |
+
+**Scribble to search.** A short stroke is not a mistake — scribble over a run
+of text and it is read directly, or loosely loop a thing to snap to it.
+
+| | |
+|---|---|
 | ![Scribble over text with the glow](docs/kcircle-05-overlay-scribble.png) | ![Lens visual matches in the fullscreen overlay](docs/kcircle-04-lens-visual-matches.png) |
+
+**Results.** The full Lens result set in an embedded view, left exactly as a
+browser would render it. Text (server-side OCR, selectable and copyable) and
+Visual matches on one bar, in a single header.
+
+| | |
+|---|---|
 | ![Results panel with current header and bottom bar](docs/kcircle-01-results-panel.png) | ![Text and Visual matches tabs with controls](docs/kcircle-06-panel-text-visual.png) |
 
 > Captions are my reading; they are descriptive, not verified line-by-line.
