@@ -16,17 +16,25 @@ import atexit
 import itertools
 import os
 import queue
-import socket
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 
-from PyQt6.QtCore import QPointF, QRect, QRectF, Qt, QSharedMemory, QThread, QTimer, QUrl, pyqtSignal
-from PyQt6.QtNetwork import QLocalServer, QLocalSocket
-
+from PyQt6.QtCore import (
+    QPointF,
+    QRect,
+    QRectF,
+    QSharedMemory,
+    Qt,
+    QThread,
+    QTimer,
+    QUrl,
+    pyqtSignal,
+)
 from PyQt6.QtGui import (
     QBrush,
     QColor,
@@ -43,6 +51,7 @@ from PyQt6.QtGui import (
     QRegion,
     QShortcut,
 )
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -894,7 +903,19 @@ class SelectionOverlay(QWidget):
         # out if it misbehaves on a given setup.
         flags = (Qt.WindowType.FramelessWindowHint
                  | Qt.WindowType.WindowStaysOnTopHint)
-        if os.environ.get("KCIRCLE_NO_BYPASS_WM") != "1":
+        # KWin keeps panels and docks on their own top layer, which a plain
+        # always-on-top window cannot rise above on X11, so the real panel
+        # would show through the capture and the frozen image would not line
+        # up with what is on screen. BypassWindowManagerHint fixes that there.
+        #
+        # On Wayland the hint is ignored by the compositor, and worse, it can
+        # stop Qt from presenting a normal fullscreen toplevel. That is
+        # precisely the request KWin needs in order to tuck the panel away,
+        # the way it does when a video player goes fullscreen. So on Wayland
+        # we leave the flag off and rely on showFullScreen() alone.
+        wayland = ("wayland" in os.environ.get("QT_QPA_PLATFORM", "").lower()
+                   or bool(os.environ.get("WAYLAND_DISPLAY")))
+        if os.environ.get("KCIRCLE_NO_BYPASS_WM") != "1" and not wayland:
             flags |= Qt.WindowType.BypassWindowManagerHint
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -3054,7 +3075,8 @@ def main():
             ov.close()
             logg.error("capture failed: %s", message)
             if QSystemTrayIcon.isSystemTrayAvailable():
-                tray.showMessage("Circle to Search", "Capture failed; still running in the tray",
+                tray.showMessage("Circle to Search",
+                                 "Capture failed; still running in the tray",
                                  QSystemTrayIcon.MessageIcon.Warning, 3000)
 
         def on_captured(shot_path):
@@ -3064,7 +3086,18 @@ def main():
             ov.set_shot(shot_path)
             # Do not cover the desktop while spectacle is capturing it. A
             # visible fullscreen overlay would be captured as the black frame.
-            ov.show()
+            #
+            # show(), even with the size pinned, is only an always-on-top
+            # window. On Wayland KWin keeps its panel on a higher layer than
+            # such windows, so the taskbar showed through the capture - the
+            # "two taskbars" artefact, one frozen and one live. A real
+            # fullscreen request is what makes KWin hide the panel.
+            # BypassWindowManagerHint is ignored by Wayland compositors, so it
+            # cannot do this job there.
+            if os.environ.get("KCIRCLE_NO_FULLSCREEN") != "1":
+                ov.showFullScreen()
+            else:
+                ov.show()
             ov.raise_()
             ov.activateWindow()
             if scope != "select":

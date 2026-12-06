@@ -101,7 +101,7 @@ as a browser would render it.
   keeps the app alive with everything still loaded. It goes to the **system
   tray**, and a notification says so — a frameless always-on-top panel has no
   taskbar entry, so without that it would simply vanish. Click the tray icon
-  to bring it back.
+  to start a new search, or right-click it and choose **Restore panel**.
 
 Launching kcircle while it is already running starts a new search in the
 existing resident process instead of starting a second session. The tray icon
@@ -150,6 +150,24 @@ path, where it would replace your clipboard unasked.
 Since no panel appears, a tray notification reports what happened — how much
 was copied, or that nothing readable was found. Without it, silence would look
 identical to a failed gesture.
+
+## The capture overlay covers the whole screen
+
+When capture starts, the overlay becomes a real fullscreen window — the same
+kind of window a video player uses. KWin tucks the panel away for a fullscreen
+toplevel, so the taskbar is not visible while you are selecting.
+
+This matters on Wayland. An always-on-top window is *not* enough: KWin keeps
+its panel on a separate layer above ordinary windows, so the live taskbar
+showed through the frozen capture, producing two taskbars at once — one from
+the screenshot and one still running underneath. `BypassWindowManagerHint`
+cannot fix that because Wayland compositors ignore it; on Wayland the overlay
+now leaves that flag off so it remains a normal fullscreen toplevel. On X11,
+where the hint does work, it is still used.
+
+The overlay is still pinned with `setFixedSize()` to the whole virtual
+desktop, so fullscreen does not shrink it to the primary monitor or leave a
+strip uncovered on a scaled display.
 
 ## Tap and scribble
 
@@ -451,7 +469,8 @@ Environment:
 | `KCIRCLE_LOG` | `debug` for verbose logging, or a log file path |
 | `KCIRCLE_CROP_BG` | `white` to flatten a lasso crop onto an opaque background; the default keeps it transparent |
 | `KCIRCLE_REPROBE` | `1` to re-run the QtWebEngine health check |
-| `KCIRCLE_NO_BYPASS_WM` | `1` to drop `BypassWindowManagerHint` from the capture overlay |
+| `KCIRCLE_NO_BYPASS_WM` | `1` to drop `BypassWindowManagerHint` from the capture overlay (X11 only — it is already off on Wayland) |
+| `KCIRCLE_NO_FULLSCREEN` | `1` to use an always-on-top window instead of a real fullscreen one; only useful if a compositor mishandles fullscreen |
 | `KCIRCLE_NO_SNAP` | `1` to disable the tap and scribble-to-search detection |
 
 Debug logging records the selection region, the crop size, how much of the
@@ -565,7 +584,7 @@ hand and see that icon, add the line.
 
 ## Tests
 
-A local matrix of 280 checks covers every scope, shape and user-agent
+A local matrix of 299 checks covers every scope, shape and user-agent
 combination, and asserts the invariants that have actually broken:
 
 - a selection never uploads the whole screenshot, and the visual tab never

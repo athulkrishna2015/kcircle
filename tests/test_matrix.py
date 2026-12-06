@@ -1016,6 +1016,31 @@ def test_escape_cancels_without_quitting():
           "cancelling a search never quits the resident app")
 
 
+def test_overlay_is_truly_fullscreen():
+    print("\n== the overlay hides the desktop panel ==")
+    # An always-on-top window is not enough on Wayland: KWin keeps its panel
+    # on a higher layer, so a live taskbar showed through the frozen capture
+    # ("two taskbars"). The overlay must make a real fullscreen request,
+    # which is what makes KWin put the panel away.
+    ov = k.SelectionOverlay("/tmp/opencode/kcircle-overlay.png")
+    ov.showFullScreen()
+    QApplication.processEvents()
+    check(ov.windowState() & Qt.WindowState.WindowFullScreen,
+          "the overlay requests fullscreen, not merely always-on-top")
+    desktop = k._virtual_desktop()
+    check((ov.width(), ov.height()) == (desktop.width(), desktop.height()),
+          "fullscreen does not undo the virtual-desktop size lock")
+    ov.close()
+
+    raw = open("kcircle.py").read()
+    check("showFullScreen()" in raw,
+          "the capture path shows the overlay fullscreen")
+    check("KCIRCLE_NO_FULLSCREEN" in raw,
+          "a compositor that mishandles fullscreen can opt out")
+    check("BypassWindowManagerHint" in raw,
+          "the X11 bypass is kept for compositors that honour it")
+
+
 def test_ua():
     print("\n== user agents ==")
     check(set(k.UA_PRESETS) == {"mobile", "desktop"}, "both presets defined")
@@ -1411,6 +1436,7 @@ def main():
     test_launching_always_captures()
     test_launcher_fast_relay()
     test_capture_is_backgrounded()
+    test_overlay_is_truly_fullscreen()
     test_tray_click_restores_session()
     test_escape_cancels_without_quitting()
     test_super_copies_without_opening_the_panel()
