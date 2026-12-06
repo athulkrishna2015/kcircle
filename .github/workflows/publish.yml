@@ -59,9 +59,14 @@ jobs:
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
+          # Explicit paths: a shell glob does not match the hidden .SRCINFO,
+          # and a bare directory picked up stray default.* artifacts.
           files: |
-            dist/*
-            aur-out/*
+            dist/*.whl
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+            aur-out/PKGBUILD
+            aur-out/.SRCINFO
           generate_release_notes: true
 
       - uses: actions/upload-artifact@v4
@@ -93,12 +98,15 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
 
   aur-publish:
-    name: Update AUR package definitions
+    name: Update AUR package
     needs: build
     runs-on: ubuntu-latest
     steps:
       # Secrets cannot be referenced in a job-level if: expression. Test it
       # in a step instead, and guard every step that needs the key.
+      #
+      # The key authenticates to aur.archlinux.org, NOT to GitHub. It is the
+      # same key registered with the AUR account.
       - name: Check for the AUR key
         id: aur_key
         env:
@@ -109,31 +117,38 @@ jobs:
           else
             echo 'AUR_SSH_PRIVATE_KEY is not set; skipping' >&2
           fi
-      - uses: actions/checkout@v4
-        if: steps.aur_key.outputs.available == 'true'
-        with:
-          repository: athulkrishna2015/aur
-          ssh-key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-          path: aur-repo
       - uses: actions/download-artifact@v4
         if: steps.aur_key.outputs.available == 'true'
         with:
           name: aur-files
           path: aur-files
-      - name: Install regenerated PKGBUILD and .SRCINFO
+      - name: Push to aur.archlinux.org
         if: steps.aur_key.outputs.available == 'true'
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          mkdir -p aur-repo/kcircle
-          cp aur-files/PKGBUILD aur-repo/kcircle/PKGBUILD
-          cp aur-files/.SRCINFO aur-repo/kcircle/.SRCINFO
-          cd aur-repo
-          git config user.name 'github-actions'
-          git config user.email 'actions@github.com'
-          git add kcircle
-          if git diff --cached --quiet; then
-            echo 'AUR files already up to date'
+          mkdir -p "$HOME/.ssh"
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$HOME/.ssh/aur"
+          chmod 600 "$HOME/.ssh/aur"
+          printf 'Host aur.archlinux.org\n\tIdentityFile %s\n\tStrictHostKeyChecking no\n' \
+            "$HOME/.ssh/aur" > "$HOME/.ssh/config"
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/aur -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+
+          pkgname=kcircle
+          work="$(mktemp -d)"
+          if ! git clone -q "ssh://aur@aur.archlinux.org/$pkgname.git" "$work" 2>"$RUNNER_TEMP/aur-clone.err"; then
+            # A new package base has no AUR repo yet; AUR creates it on push.
+            git init -q "$work"
+            git -C "$work" remote add origin "ssh://aur@aur.archlinux.org/$pkgname.git"
+          fi
+          cp aur-files/PKGBUILD aur-files/.SRCINFO "$work/"
+          git -C "$work" add -A
+          if git -C "$work" diff --cached --quiet; then
+            echo 'AUR already has this version; no push needed'
           else
-            git commit -m 'kcircle: update to ${{ needs.build.outputs.version }}'
-            git push
+            git -C "$work" -c user.name=kcircle-ci \
+                          -c user.email=actions@github.com \
+                          commit -qm "kcircle: update to ${{ needs.build.outputs.version }}"
+            git -C "$work" push origin HEAD:master
           fi
