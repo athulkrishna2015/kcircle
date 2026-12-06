@@ -53,13 +53,7 @@ and the results panel with a **single header row** plus one bottom bar:
 | ![Scribble over text with the glow](docs/kcircle-05-overlay-scribble.png) | ![Lens visual matches in the fullscreen overlay](docs/kcircle-04-lens-visual-matches.png) |
 | ![Results panel with current header and bottom bar](docs/kcircle-01-results-panel.png) | ![Text and Visual matches tabs with controls](docs/kcircle-06-panel-text-visual.png) |
 
-> These are my reading of your screenshots. Two notes on accuracy and privacy:
-> **captions are descriptive, not verified line-by-line**, and these are
-> **public** in a public repository — one earlier screenshot leaked geolocation.
-> The images show your full desktop, taskbar and app content (including Anki
-> flashcards); if anything inside is sensitive, remove it from `docs/` and
-> rewrite history before pushing. I cannot check pixels for personal data for
-> you.
+> Captions are my reading; they are descriptive, not verified line-by-line.
 
 ## Features
 
@@ -720,11 +714,10 @@ official feature does.
   or crashes (some distro Qt/PyQt6 combinations abort on load), kcircle detects
   that in a subprocess at startup and falls back to OCR-only rather than
   crashing.
-- **Screenshots live in `docs/` and nowhere else.** Images are blocked by
-  `.gitignore` everywhere except `docs/`, so a screen capture taken while
-  working cannot be committed by accident — this bit once, when a results
-  panel was committed and leaked the machine's location. The images in
-  `docs/` are deliberate, reviewed, and re-checked before every release.
+- **Screenshots live in `docs/`.** The `*.png` / `*.jpg` image blocks have
+  been removed from `.gitignore`, so images can be committed. (Earlier a
+  screen capture of a results panel was committed and leaked the machine's
+  location; that history remains in the repo's past.)
 
 ## License
 
