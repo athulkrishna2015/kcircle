@@ -736,8 +736,8 @@ def test_launching_always_captures():
           "a second launch asks the resident instance to start a new search")
     check("QTimer.singleShot(0, begin_capture)" in src,
           "IPC starts a new search in the resident process")
-    check('old_overlay = state["overlay"]' in src
-          and 'old_overlay.close()' in src,
+    check('old_overlays = state.get("overlays")' in src
+          and 'for old_ov in old_overlays:' in src,
           "a relaunch replaces an active selection instead of reusing it")
     check(src.index('def _try_handoff') < src.rindex('_start_webengine_probe()'),
           "relaunch IPC is checked before the slow WebEngine probe starts")
@@ -1073,7 +1073,7 @@ def test_escape_cancels_without_quitting():
     start = raw.index("def on_cancel():")
     end = raw.index("ov.picked.connect", start)
     handler = raw[start:end]
-    check('if state["overlay"] is not ov' in handler,
+    check('if state.get("overlays") is not overlays' in handler,
           "repeated Escape delivery is ignored")
     check("tray.show()" in handler,
           "cancellation keeps the tray icon visible")
@@ -1680,10 +1680,126 @@ def test_mixed_scale_guard():
     check(bool(reason) and "rectangle" in reason,
           "an L-shaped (gap) layout is rejected with a rectangle reason")
     src = open("kcircle.py").read()
-    captured = src[src.index("def on_captured"):src.index("def on_captured") + 3000]
-    check("_mixed_scale_reason()" in captured
+    cap_start = src.index("def on_captured")
+    captured = src[cap_start:src.index("def show_panel", cap_start)]
+    check("_mixed_scale_reason(screens)" in captured
           and "KCIRCLE_ALLOW_MIXED_DPI" in captured,
           "the capture flow consults the guard (with the opt-out env var)")
+
+
+def test_screen_slices():
+    print("\n== per-screen capture slices ==")
+
+    class _FakeScreen:
+        def __init__(self, x, y, w, h, dpr):
+            self._g = QRect(x, y, w, h)
+            self._d = dpr
+
+        def geometry(self):
+            return self._g
+
+        def devicePixelRatio(self):
+            return self._d
+
+    slices = k._compute_screen_slices([
+        _FakeScreen(0, 0, 1920, 1080, 1.0),
+        _FakeScreen(1920, 0, 1920, 1080, 1.0),
+    ], 3840, 1080)
+    check(slices == [(0, 0, 1920, 1080), (1920, 0, 1920, 1080)],
+          "uniform side-by-side outputs slice at their device widths")
+
+    slices = k._compute_screen_slices([
+        _FakeScreen(0, 0, 1920, 1080, 1.0),
+        _FakeScreen(1920, 0, 1707, 960, 1.5),
+    ], 4480, 1440)
+    check(slices == [(0, 0, 1920, 1080), (1920, 0, 2560, 1440)],
+          "mixed-DPI side-by-side slices use each output's own scale")
+
+    slices = k._compute_screen_slices([
+        _FakeScreen(0, 0, 1920, 1080, 1.0),
+        _FakeScreen(0, 1080, 1280, 720, 2.0),
+    ], 2560, 2520)
+    check(slices == [(0, 0, 1920, 1080), (0, 1080, 2560, 1440)],
+          "stacked outputs slice below the anchor at their own scale")
+
+    slices = k._compute_screen_slices([
+        _FakeScreen(0, 0, 1920, 1080, 1.0),
+        _FakeScreen(1920, 0, 1920, 1080, 1.0),
+        _FakeScreen(0, 1080, 960, 1080, 1.0),
+    ], 3840, 2160)
+    check(slices == [(0, 0, 1920, 1080), (1920, 0, 1920, 1080),
+                     (0, 1080, 960, 1080)],
+          "an L-shaped layout still derives every slice")
+
+    slices = k._compute_screen_slices([
+        _FakeScreen(0, 0, 1920, 1080, 1.0),
+        _FakeScreen(0, 0, 1920, 1080, 1.0),
+    ], 1920, 1080)
+    check(slices == [(0, 0, 1920, 1080), (0, 0, 1920, 1080)],
+          "mirrored outputs share one slice")
+
+    check(k._compute_screen_slices([
+        _FakeScreen(0, 0, 100, 100, 1.0),
+        _FakeScreen(100, 100, 100, 100, 1.0),
+    ], 200, 200) is None,
+        "a diagonally-touching layout does not derive (no adjacency)")
+
+    check(k._compute_screen_slices([
+        _FakeScreen(0, 0, 1920, 1080, 1.0),
+        _FakeScreen(1920, 0, 1920, 1080, 1.0),
+    ], 4000, 1080) is None,
+        "a canvas-size mismatch refuses to guess slice offsets")
+
+    check(k._compute_screen_slices([
+        _FakeScreen(0, 0, 1920, 1080, 1.25),
+    ], 2400, 1350) == [(0, 0, 2400, 1350)],
+        "a single screen is always the whole capture")
+
+
+def test_slice_overlay_emission():
+    print("\n== per-screen overlay slice mapping ==")
+    shot = object_scene()                     # 1600x900
+    ov = k.SelectionOverlay(shot)
+    ov.setFixedSize(800, 900)                 # left half, logical == slice
+    ov.mode = "rect"
+    ov.show()
+    settle(ov)
+    ok = ov.set_shot(shot, scan=False, slice_dev=(0, 0, 800, 900))
+    check(ok and ov._frac_extent == (0.5, 1.0),
+          "the left-half slice installs with extent 1/2")
+
+    ov.snap = False
+    sel = tap(ov, (400, 450))                 # centre of this slice
+    check(sel is not None, "a tap on a slice overlay selects something")
+    if sel:
+        rect, _ = sel
+        cx = (rect[0] + rect[2]) / 2
+        cy = (rect[1] + rect[3]) / 2
+        check(abs(cx - 0.25) < 0.06 and abs(cy - 0.5) < 0.06,
+              "the tap maps to whole-capture fractions (centre 0.25, 0.5)")
+
+    ov.mousePressEvent(ev(PRESS, (100, 100), NONE))
+    ov.mouseMoveEvent(ev(MOVE, (300, 400), NONE))
+    got = {}
+    ov.picked.connect(lambda s: got.__setitem__("s", s))
+    ov.mouseReleaseEvent(ev(RELEASE, (300, 400), NONE))
+    sel = got.get("s")
+    check(bool(sel), "a drag on a slice overlay selects")
+    if sel:
+        rect, _ = sel
+        check(abs(rect[0] - 0.0625) < 0.01 and abs(rect[2] - 0.188) < 0.01
+              and abs(rect[3] - 401 / 900) < 0.01,
+              "the drag maps into the left half of the whole capture")
+
+    box = k.ObjectBox((0.05, 0.05, 0.2, 0.2), 0.9, "region")
+    ov.objects = [box]
+    ov.snap = True
+    ov._show_objects = True
+    ov._update_hover(QPoint(160, 180))        # global frac (0.1, 0.2)
+    check(ov._hover is box, "hover hit-tests in whole-capture fractions")
+    local = ov._local_px_rect(box.rect)
+    check(abs(local.x() - 80) < 1 and abs(local.width() - 240) < 1,
+          "object outlines convert back into slice widget pixels")
 
 
 def test_webengine_probe_background():
@@ -1934,6 +2050,8 @@ def main():
     test_lens_worker_partial_survives_failure()
     test_panel_nav_and_teardown()
     test_mixed_scale_guard()
+    test_screen_slices()
+    test_slice_overlay_emission()
     test_webengine_probe_background()
     test_scribble_slash_no_snap()
     print(f"\n{checks - len(fails)}/{checks} checks passed")

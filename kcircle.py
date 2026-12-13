@@ -41,6 +41,7 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import (
     QBrush,
     QColor,
+    QCursor,
     QDesktopServices,
     QFont,
     QGuiApplication,
@@ -553,10 +554,10 @@ def _mixed_scale_reason(screens=None):
     (e.g. 1920@1.0 beside 2560@1.5) shifts every selection on the
     differently-scaled output by hundreds of device pixels, and an
     L-shaped layout invents gap rectangles that correspond to no pixels.
-    Both are now rejected explicitly (see KCIRCLE_ALLOW_MIXED_DPI) rather
-    than silently cropping the wrong region. Per-screen overlays are the
-    proper fix and are left as future work: they need per-output capture
-    slices that cannot be validated without mixed-DPI hardware.
+    Per-screen overlays (see _compute_screen_slices) handle both cases
+    properly; this helper only explains the fallback when slice derivation
+    fails validation, and the legacy single-overlay path under
+    KCIRCLE_ALLOW_MIXED_DPI=1.
     """
     if screens is None:
         screens = QGuiApplication.screens()
@@ -574,6 +575,88 @@ def _mixed_scale_reason(screens=None):
     if total != union.width() * union.height():
         return "outputs do not tile a rectangle (gap/overlap regions exist)"
     return None
+
+
+def _compute_screen_slices(screens, shot_w, shot_h):
+    """Device-pixel rect of each output inside a full-desktop capture.
+
+    Returns [(x, y, w, h), ...] aligned with `screens`, or None when the
+    layout cannot be derived/validated (caller then fails loudly or uses
+    the legacy single-overlay path under KCIRCLE_ALLOW_MIXED_DPI=1).
+
+    Model: each output contributes logical-size * its own scale device
+    pixels, packed edge-adjacent in device space wherever the logical
+    layout is edge-adjacent (the KWin/spectacle stitching for ordinary
+    side-by-side and stacked arrangements, including L-shapes and
+    mirrored outputs). Positions are propagated over the adjacency graph
+    from an anchor output, normalised to the origin, and finally
+    VALIDATED against the actual capture size: a compositor that stitches
+    differently yields a canvas mismatch and None, never a silent offset.
+    """
+    if not screens or shot_w <= 0 or shot_h <= 0:
+        return None
+    if len(screens) == 1:
+        return [(0, 0, int(shot_w), int(shot_h))]
+
+    infos = []
+    for s in screens:
+        g = QRect(s.geometry())
+        dpr = float(s.devicePixelRatio()) or 1.0
+        infos.append({
+            "rect": g, "dpr": dpr,
+            "dw": round(g.width() * dpr), "dh": round(g.height() * dpr),
+            "pos": None,
+        })
+
+    def overlaps_y(a, b):
+        return a.top() <= b.bottom() and b.top() <= a.bottom()
+
+    def overlaps_x(a, b):
+        return a.left() <= b.right() and b.left() <= a.right()
+
+    anchor = min(range(len(infos)),
+                 key=lambda i: (infos[i]["rect"].y(), infos[i]["rect"].x()))
+    infos[anchor]["pos"] = (0.0, 0.0)
+
+    for _ in range(len(infos) + 1):
+        progressed = False
+        for info in infos:
+            if info["pos"] is None:
+                continue
+            gi, (ix, iy) = info["rect"], info["pos"]
+            for other in infos:
+                if other["pos"] is not None:
+                    continue
+                gj = other["rect"]
+                dprj = other["dpr"]
+                placed = None
+                if gj == gi:                       # mirrored output
+                    placed = (ix, iy)
+                elif gj.left() == gi.right() + 1 and overlaps_y(gi, gj):
+                    placed = (ix + info["dw"], iy + (gj.top() - gi.top()) * dprj)
+                elif gi.left() == gj.right() + 1 and overlaps_y(gi, gj):
+                    placed = (ix - other["dw"], iy + (gj.top() - gi.top()) * dprj)
+                elif gj.top() == gi.bottom() + 1 and overlaps_x(gi, gj):
+                    placed = (ix + (gj.left() - gi.left()) * dprj, iy + info["dh"])
+                elif gi.top() == gj.bottom() + 1 and overlaps_x(gi, gj):
+                    placed = (ix + (gj.left() - gi.left()) * dprj, iy - other["dh"])
+                if placed is not None:
+                    other["pos"] = placed
+                    progressed = True
+        if not progressed:
+            break
+
+    if any(info["pos"] is None for info in infos):
+        return None
+    min_x = min(info["pos"][0] for info in infos)
+    min_y = min(info["pos"][1] for info in infos)
+    rects = [(round(info["pos"][0] - min_x), round(info["pos"][1] - min_y),
+              info["dw"], info["dh"]) for info in infos]
+    canvas_w = max(x + w for x, _y, w, _h in rects)
+    canvas_h = max(y + h for _x, y, _w, h in rects)
+    if abs(canvas_w - shot_w) > 2 or abs(canvas_h - shot_h) > 2:
+        return None
+    return rects
 
 
 def _capture_ratio(shot_path, desktop=None) -> float:
@@ -1335,6 +1418,12 @@ class SelectionOverlay(QWidget):
         self._pending_tap = None        # (nx, ny, copy) awaiting scan results
         self._hover_size = None
         self._hint_token = 0
+        # Which slice of the full capture this overlay displays, as
+        # normalised capture fractions. (0,0)/(1,1) = the whole capture
+        # (single-overlay path); per-screen overlays narrow these so every
+        # emission still speaks in whole-capture coordinates.
+        self._frac_origin = (0.0, 0.0)
+        self._frac_extent = (1.0, 1.0)
 
         # Tap targets and scribble snapping. Both are heuristics over the
         # frozen screenshot, and both are strictly an accelerator: every one of
@@ -1411,15 +1500,20 @@ class SelectionOverlay(QWidget):
         self._hover_timer.timeout.connect(self._hover_tick)
         self._hint = hint
 
-    def set_shot(self, shot_path: str, scan: bool = True) -> bool:
+    def set_shot(self, shot_path: str, scan: bool = True,
+                 slice_dev=None) -> bool:
         """Install the frozen frame after the already-visible overlay opens.
 
+        `slice_dev` (x, y, w, h in capture device pixels) restricts this
+        overlay to one output's slice of a multi-output capture; emissions
+        are still whole-capture normalised coordinates (see _frac_origin).
+
         Returns False when the capture cannot be mapped onto this overlay
-        (undecodable, or its aspect ratio disagrees with the screen geometry
-        — e.g. spectacle returned only the primary output while the overlay
-        spans every output). Showing it anyway would silently stretch one
-        monitor's pixels across all of them and crop the wrong regions, so
-        the caller aborts through the capture-failure path instead.
+        (undecodable, out-of-bounds slice, or aspect ratio disagreeing with
+        the screen geometry — e.g. spectacle returned only the primary
+        output while the overlay spans every output). Showing it anyway
+        would silently stretch pixels and crop the wrong regions, so the
+        caller aborts through the capture-failure path instead.
         """
         pix = QPixmap(shot_path)
         if pix.isNull() or pix.width() <= 0 or pix.height() <= 0:
@@ -1428,22 +1522,69 @@ class SelectionOverlay(QWidget):
                            shot_path)
             return False
         w, h = max(1, self.width()), max(1, self.height())
-        shot_aspect = pix.width() / float(pix.height())
         screen_aspect = w / float(h)
-        if abs(shot_aspect - screen_aspect) / screen_aspect > 0.02:
-            if logg:
-                logg.error("capture %dx%d aspect %.3f does not match the "
-                           "screen geometry %dx%d aspect %.3f; refusing to "
-                           "stretch it across every output",
-                           pix.width(), pix.height(), shot_aspect,
-                           w, h, screen_aspect)
-            return False
+        if slice_dev is not None:
+            sx, sy, sw, sh = (int(v) for v in slice_dev)
+            if (sw <= 0 or sh <= 0 or sx < 0 or sy < 0
+                    or sx + sw > pix.width() or sy + sh > pix.height()):
+                if logg:
+                    logg.error("capture slice %s outside capture %dx%d",
+                               slice_dev, pix.width(), pix.height())
+                return False
+            shot_pix = pix.copy(sx, sy, sw, sh)
+            if shot_pix.isNull():
+                return False
+            slice_aspect = sw / float(sh)
+            if abs(slice_aspect - screen_aspect) / screen_aspect > 0.02:
+                if logg:
+                    logg.error("capture slice %dx%d aspect %.3f does not "
+                               "match screen %dx%d aspect %.3f",
+                               sw, sh, slice_aspect, w, h, screen_aspect)
+                return False
+            self._frac_origin = (sx / float(pix.width()),
+                                  sy / float(pix.height()))
+            self._frac_extent = (sw / float(pix.width()),
+                                  sh / float(pix.height()))
+            self.shot = shot_pix
+        else:
+            shot_aspect = pix.width() / float(pix.height())
+            if abs(shot_aspect - screen_aspect) / screen_aspect > 0.02:
+                if logg:
+                    logg.error("capture %dx%d aspect %.3f does not match the "
+                               "screen geometry %dx%d aspect %.3f; refusing "
+                               "to stretch it across every output",
+                               pix.width(), pix.height(), shot_aspect,
+                               w, h, screen_aspect)
+                return False
+            self._frac_origin = (0.0, 0.0)
+            self._frac_extent = (1.0, 1.0)
+            self.shot = pix
         self.shot_path = shot_path
-        self.shot = pix
         if scan:
             self._start_object_scan(shot_path)
         self.update()
         return True
+
+    # -- slice coordinate transforms (widget px <-> capture fractions) ----
+    def _to_global_frac(self, lx, ly):
+        (ox, oy), (ex, ey) = self._frac_origin, self._frac_extent
+        return (ox + lx * ex, oy + ly * ey)
+
+    def _to_local_frac(self, gx, gy):
+        (ox, oy), (ex, ey) = self._frac_origin, self._frac_extent
+        return (((gx - ox) / ex if ex else 0.0),
+                ((gy - oy) / ey if ey else 0.0))
+
+    def _global_from_point(self, pt):
+        return self._to_global_frac(pt.x() / float(max(1, self.width())),
+                                     pt.y() / float(max(1, self.height())))
+
+    def _local_px_rect(self, grect):
+        """A whole-capture normalised rect as widget-pixel QRectF."""
+        lx1, ly1 = self._to_local_frac(grect[0], grect[1])
+        lx2, ly2 = self._to_local_frac(grect[2], grect[3])
+        w, h = max(1, self.width()), max(1, self.height())
+        return QRectF(lx1 * w, ly1 * h, (lx2 - lx1) * w, (ly2 - ly1) * h)
 
     def _start_object_scan(self, shot_path: str):
         if os.environ.get("KCIRCLE_NO_SNAP") == "1":
@@ -1502,9 +1643,8 @@ class SelectionOverlay(QWidget):
         # hover glow alive mid-stroke.
         if (self.origin is None and self._show_objects and self.snap
                 and self.objects):
-            w = max(1, self.width())
-            h = max(1, self.height())
-            obj = self.object_at(pos.x() / w, pos.y() / h)
+            gx, gy = self._global_from_point(pos)
+            obj = self.object_at(gx, gy)
         self._set_hover(obj, pos)
 
     def _set_hover(self, obj, pos=None):
@@ -1525,15 +1665,13 @@ class SelectionOverlay(QWidget):
         self._hover = obj
         self._hover_size = (w, h)
         self.hover_glow.drawing = True
-        x1, y1, x2, y2 = obj.rect
+        local = self._local_px_rect(obj.rect)
         if pos is None:
             # No cursor position (resize rebuild): park the spark on the
             # object's centre rather than at the (0, 0) default.
-            self.hover_glow.spark = QPointF(
-                (x1 + x2) / 2.0 * w, (y1 + y2) / 2.0 * h)
+            self.hover_glow.spark = local.center()
         path = QPainterPath()
-        path.addRoundedRect(QRectF(x1 * w, y1 * h,
-                                   (x2 - x1) * w, (y2 - y1) * h), 4, 4)
+        path.addRoundedRect(local, 4, 4)
         self.hover_glow.path = path
         self.update()
         if not self._hover_timer.isActive():
@@ -1576,13 +1714,18 @@ class SelectionOverlay(QWidget):
         return max(48, int(min(self.width(), self.height()) * 0.08))
 
     def _tap_rect(self, nx, ny):
-        # Per-axis half-extents, so the fallback box is a square of _tap_size()
-        # pixels on any aspect ratio. Using the shorter screen side for both
-        # axes made the box several times too wide on a widescreen display.
-        half_x = self._tap_size() / 2.0 / float(max(1, self.width()))
-        half_y = self._tap_size() / 2.0 / float(max(1, self.height()))
-        return (max(0.0, nx - half_x), max(0.0, ny - half_y),
-                min(1.0, nx + half_x), min(1.0, ny + half_y))
+        # nx, ny are whole-capture fractions. The fallback box is a square of
+        # _tap_size() widget pixels around the tap: compute half-extents in
+        # local fractions (per-axis, so any aspect ratio stays square —
+        # using the shorter side for both axes made it several times too
+        # wide on widescreen), then map the corners to global fractions.
+        lx, ly = self._to_local_frac(nx, ny)
+        hlx = self._tap_size() / 2.0 / float(max(1, self.width()))
+        hly = self._tap_size() / 2.0 / float(max(1, self.height()))
+        gx1, gy1 = self._to_global_frac(max(0.0, lx - hlx), max(0.0, ly - hly))
+        gx2, gy2 = self._to_global_frac(min(1.0, lx + hlx), min(1.0, ly + hly))
+        return (min(1.0, max(0.0, gx1)), min(1.0, max(0.0, gy1)),
+                min(1.0, max(0.0, gx2)), min(1.0, max(0.0, gy2)))
 
     def object_for_stroke(self, rect, poly=None):
         """Best object to snap a loose scribble onto.
@@ -1746,10 +1889,7 @@ class SelectionOverlay(QWidget):
             for box in self.objects:
                 if box is self._hover:
                     continue                     # the glow stands in for it
-                r = QRectF(box.rect[0] * self.width(), box.rect[1] * self.height(),
-                           (box.rect[2] - box.rect[0]) * self.width(),
-                           (box.rect[3] - box.rect[1]) * self.height())
-                p.drawRoundedRect(r, 4, 4)
+                p.drawRoundedRect(self._local_px_rect(box.rect), 4, 4)
 
         if shape is not None:
             p.save()
@@ -1914,8 +2054,10 @@ class SelectionOverlay(QWidget):
                 self._reset()
                 self._flash_hint("Selection too small — draw a larger area")
                 return
-            poly = [(pt.x() / w, pt.y() / h) for pt in self.path]
-            rect = (min(xs) / w, min(ys) / h, max(xs) / w, max(ys) / h)
+            poly = [self._global_from_point(pt) for pt in self.path]
+            _gx1, _gy1 = self._to_global_frac(min(xs) / w, min(ys) / h)
+            _gx2, _gy2 = self._to_global_frac(max(xs) / w, max(ys) / h)
+            rect = (_gx1, _gy1, _gx2, _gy2)
             if logg:
                 logg.info("lasso: %d points, bbox %.3f,%.3f-%.3f,%.3f",
                           len(poly), *rect)
@@ -1942,11 +2084,13 @@ class SelectionOverlay(QWidget):
             self._flash_hint("Selection too small — draw a larger area")
             return
         # QRect right()/bottom() are inclusive: +1 so the emitted region
-        # covers the last row/column the user actually dragged over.
-        norm = (min(1.0, max(0.0, rect.left() / w)),
-                min(1.0, max(0.0, rect.top() / h)),
-                min(1.0, max(0.0, (rect.right() + 1) / w)),
-                min(1.0, max(0.0, (rect.bottom() + 1) / h)))
+        # covers the last row/column the user actually dragged over. Local
+        # fractions are mapped into whole-capture fractions for slices.
+        _gx1, _gy1 = self._to_global_frac(rect.left() / w, rect.top() / h)
+        _gx2, _gy2 = self._to_global_frac((rect.right() + 1) / w,
+                                          (rect.bottom() + 1) / h)
+        norm = (min(1.0, max(0.0, _gx1)), min(1.0, max(0.0, _gy1)),
+                min(1.0, max(0.0, _gx2)), min(1.0, max(0.0, _gy2)))
         poly = None
         if mode in ("ellipse", "circle"):
             # Send the shape that was previewed, not its bounding box: the
@@ -1979,8 +2123,7 @@ class SelectionOverlay(QWidget):
 
     def _handle_tap(self, copy=False):
         """Turn a tap into a selection of whatever object it landed on."""
-        nx = self.current.x() / float(max(1, self.width()))
-        ny = self.current.y() / float(max(1, self.height()))
+        nx, ny = self._global_from_point(self.current)
         if self._scan_pending and self.snap:
             # The detector has not answered yet. A muscle-memory click in
             # the first few hundred ms would otherwise select the small
@@ -4133,14 +4276,15 @@ def main():
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
-    state = {"panel": None, "overlay": None}
+    state = {"panel": None, "overlays": []}
 
     def restore_panel(*_):
         """Restore the one resident session without starting another capture."""
-        overlay = state["overlay"]
-        if overlay is not None:
-            overlay.raise_()
-            overlay.activateWindow()
+        overlays = state.get("overlays") or []
+        if overlays:
+            for overlay in overlays:
+                overlay.raise_()
+                overlay.activateWindow()
             return
         panel = state["panel"]
         if panel is None or panel._closing:
@@ -4193,13 +4337,23 @@ def main():
             logg.info("no system tray: a minimized panel cannot be restored")
 
     def begin_capture():
-        """Show the scan surface immediately, then capture it in background."""
-        if state["overlay"] is not None:
+        """Show the scan surface immediately, then capture it in background.
+
+        With more than one output (and without the legacy override) there is
+        one overlay per screen, each fullscreened on its own output and fed
+        its own slice of the capture (see _compute_screen_slices); every
+        emission is still in whole-capture normalised coordinates. A single
+        screen — or KCIRCLE_ALLOW_MIXED_DPI=1 — keeps the legacy spanning
+        overlay. Window/screen scopes never show an overlay, so they always
+        use the single hidden one.
+        """
+        old_overlays = state.get("overlays") or []
+        if old_overlays:
             # An external relaunch always means a new search. Replace an
             # in-progress selection rather than silently reusing it.
-            old_overlay = state["overlay"]
-            state["overlay"] = None
-            old_overlay.close()
+            state["overlays"] = []
+            for old_ov in old_overlays:
+                old_ov.close()
             if logg:
                 logg.info("restarting the active selection from a relaunch")
         panel = state["panel"]
@@ -4208,15 +4362,36 @@ def main():
         scope = load_settings().get("scope", "select")
         if scope not in CAPTURE_SCOPES:
             scope = "select"
-        ov = SelectionOverlay()
-        state["overlay"] = ov
+        screens = QGuiApplication.screens()
+        legacy = os.environ.get("KCIRCLE_ALLOW_MIXED_DPI") == "1"
+        per_screen = scope == "select" and len(screens) > 1 and not legacy
+        overlays = []
+        if per_screen:
+            for scr in screens:
+                ov = SelectionOverlay()
+                g = scr.geometry()
+                ov.setGeometry(g)
+                if os.environ.get("KCIRCLE_NO_SIZE_LOCK") != "1":
+                    ov.setFixedSize(g.width(), g.height())
+                handle = ov.windowHandle()
+                if handle is not None:
+                    handle.setScreen(scr)
+                overlays.append(ov)
+        else:
+            overlays = [SelectionOverlay()]
+        state["overlays"] = overlays
         shot = None
 
+        def close_overlays():
+            if state.get("overlays") is overlays:
+                state["overlays"] = []
+            for o in overlays:
+                o.close()
+
         def on_capture_failed(message):
-            if state["overlay"] is not ov:
+            if state.get("overlays") is not overlays:
                 return          # superseded by a cancel/relaunch; stay gone
-            state["overlay"] = None
-            ov.close()
+            close_overlays()
             logg.error("capture failed: %s", message)
             if QSystemTrayIcon.isSystemTrayAvailable():
                 tray.showMessage("Circle to Search",
@@ -4224,39 +4399,47 @@ def main():
                                  QSystemTrayIcon.MessageIcon.Warning, 3000)
 
         def on_captured(shot_path):
-            if state["overlay"] is not ov:
+            if state.get("overlays") is not overlays:
                 # The user cancelled (or relaunched) while spectacle was
-                # still grabbing the screen. Showing this overlay now would
-                # resurrect a capture the user already dismissed.
+                # still grabbing the screen. Showing these overlays now
+                # would resurrect a capture the user already dismissed.
                 return
             nonlocal shot
             shot = shot_path
             logg.info("captured scope=%s -> %s", scope, shot_path)
-            # Mixed-scale layouts cannot be mapped by one spanning overlay
-            # (see _mixed_scale_reason): fail loudly instead of cropping the
-            # wrong region, unless the user explicitly opts into the legacy
-            # approximate mapping with KCIRCLE_ALLOW_MIXED_DPI=1.
-            if scope == "select" \
-                    and os.environ.get("KCIRCLE_ALLOW_MIXED_DPI") != "1":
-                reason = _mixed_scale_reason()
-                if reason:
-                    on_capture_failed(
-                        f"unsupported display layout: {reason}. "
-                        "Set KCIRCLE_ALLOW_MIXED_DPI=1 to try anyway "
-                        "(selections may be misaligned).")
+            if scope == "select":
+                pix = QPixmap(shot_path)
+                if pix.isNull() or pix.width() <= 0 or pix.height() <= 0:
+                    on_capture_failed("captured image could not be decoded")
                     return
-            # Validate the frame against the overlay geometry before showing
-            # anything: a primary-only or undecodable capture must fail
-            # loudly here, not stretch silently across every output. Only
-            # the select scope is mapped onto the overlay — window/screen
-            # captures are image-relative and legitimately differ in aspect.
-            # The object scan is also pointless there (the overlay closes
-            # immediately), so skip it.
-            installed = ov.set_shot(shot_path, scan=(scope == "select"))
-            if scope == "select" and not installed:
-                on_capture_failed(
-                    "captured image does not match the screen geometry")
-                return
+                if per_screen:
+                    slices = _compute_screen_slices(
+                        screens, pix.width(), pix.height())
+                    if slices is None:
+                        reason = _mixed_scale_reason(screens) or \
+                            "capture size does not match the display layout"
+                        on_capture_failed(
+                            f"unsupported display layout: {reason}. "
+                            "Set KCIRCLE_ALLOW_MIXED_DPI=1 to try the legacy "
+                            "single-overlay mapping (selections may be "
+                            "misaligned).")
+                        return
+                    for ov, sl in zip(overlays, slices, strict=True):
+                        if not ov.set_shot(shot_path, scan=True, slice_dev=sl):
+                            on_capture_failed(
+                                "captured image does not match the screen "
+                                "geometry")
+                            return
+                elif not overlays[0].set_shot(shot_path, scan=True):
+                    # Validate before showing anything: a primary-only
+                    # capture must fail loudly here, not stretch silently
+                    # across every output (see SelectionOverlay.set_shot).
+                    on_capture_failed(
+                        "captured image does not match the screen geometry")
+                    return
+            else:
+                for ov in overlays:
+                    ov.set_shot(shot_path, scan=False)
             # Do not cover the desktop while spectacle is capturing it. A
             # visible fullscreen overlay would be captured as the black frame.
             #
@@ -4266,32 +4449,37 @@ def main():
             # "two taskbars" artefact, one frozen and one live. A real
             # fullscreen request is what makes KWin hide the panel.
             # BypassWindowManagerHint is ignored by Wayland compositors, so it
-            # cannot do this job there.
-            if os.environ.get("KCIRCLE_NO_FULLSCREEN") != "1":
-                # NormCap's order, learned from a tool that actually covers
-                # the panel on this desktop: on Wayland a window that has
-                # never been shown must be shown first. Calling
-                # showFullScreen() on a hidden window makes KWin fullscreen it
-                # inside the work area, leaving the live taskbar exposed
-                # under the frozen one.
-                ov.show()
-                ov.showFullScreen()
-            else:
-                ov.show()
-            ov.raise_()
-            ov.activateWindow()
-            ov.setFocus()
+            # cannot be used there. Fullscreen is per-output, which is
+            # exactly why the multi-screen path uses one overlay per screen.
+            for ov in overlays:
+                if os.environ.get("KCIRCLE_NO_FULLSCREEN") != "1":
+                    # NormCap's order, learned from a tool that actually
+                    # covers the panel on this desktop: on Wayland a window
+                    # that has never been shown must be shown first. Calling
+                    # showFullScreen() on a hidden window makes KWin
+                    # fullscreen it inside the work area, leaving the live
+                    # taskbar exposed under the frozen one.
+                    ov.show()
+                    ov.showFullScreen()
+                else:
+                    ov.show()
+                ov.raise_()
+                ov.activateWindow()
+            cursor_screen = QGuiApplication.screenAt(QCursor.pos())
+            primary = next((o for o in overlays
+                            if o.screen() is cursor_screen), overlays[0])
+            primary.setFocus()
             if logg:
-                scr = ov.screen()
-                logg.info("overlay shown: %dx%d at %d,%d state=%s "
-                          "screen=%s avail=%s",
-                          ov.width(), ov.height(), ov.x(), ov.y(),
-                          ov.windowState(),
-                          scr.geometry() if scr else None,
-                          scr.availableGeometry() if scr else None)
+                for ov in overlays:
+                    scr = ov.screen()
+                    logg.info("overlay shown: %dx%d at %d,%d state=%s "
+                              "screen=%s avail=%s",
+                              ov.width(), ov.height(), ov.x(), ov.y(),
+                              ov.windowState(),
+                              scr.geometry() if scr else None,
+                              scr.availableGeometry() if scr else None)
             if scope != "select":
-                state["overlay"] = None
-                ov.close()
+                close_overlays()
                 show_panel(shot_path, (0.0, 0.0, 1.0, 1.0), None)
 
         def show_panel(shot_path, region, poly):
@@ -4345,8 +4533,7 @@ def main():
         def on_pick(selection):
             if shot is None:
                 return
-            state["overlay"] = None
-            ov.close()
+            close_overlays()
             region, poly = selection
             logg.info("picked region=%.3f,%.3f-%.3f,%.3f poly=%s",
                       *region, f"{len(poly)}pts" if poly else "none")
@@ -4360,8 +4547,7 @@ def main():
             """
             if shot is None:
                 return
-            state["overlay"] = None
-            ov.close()
+            close_overlays()
             region, poly = selection
             logg.info("copy-only region=%.3f,%.3f-%.3f,%.3f poly=%s",
                       *region, f"{len(poly)}pts" if poly else "none")
@@ -4425,14 +4611,16 @@ def main():
                 logg.info("copy-only: %s - %s", title, body)
 
         def on_cancel():
-            # Escape can reach both the application shortcut and the overlay's
-            # key handler. Make cancellation idempotent so the second delivery
-            # cannot tear down the resident tray session.
-            if state["overlay"] is not ov:
+            # Escape can reach every overlay's application shortcut plus the
+            # focused overlay's key handler. Cancellation is idempotent via
+            # the list-identity guard so duplicate deliveries (and the
+            # other overlays' shortcuts) cannot tear down the tray session.
+            if state.get("overlays") is not overlays:
                 return
-            state["overlay"] = None
+            state["overlays"] = []
             logg.info("cancelled by user")
-            ov.close()
+            for o in overlays:
+                o.close()
             if QSystemTrayIcon.isSystemTrayAvailable():
                 tray.show()
             # Cancelling before a selection does not bring the search window
@@ -4441,24 +4629,30 @@ def main():
             # be noise. The user can restore it from the tray if they want it.
             return
 
-        ov.picked.connect(on_pick)
-        ov.copyOnly.connect(on_copy_only)
-        ov.cancelled.connect(on_cancel)
-        # Keep the overlay hidden until the screenshot exists; otherwise the
-        # capture tool would record this window instead of the desktop.
-        ov.hide()
-        # Esc must work even if KWin refuses us keyboard focus, so grab the key
-        # at application level rather than relying on keyPressEvent
-        esc = QShortcut(QKeySequence(Qt.Key.Key_Escape), ov)
-        esc.setContext(Qt.ShortcutContext.ApplicationShortcut)
-        esc.activated.connect(on_cancel)
-        ov._esc_shortcut = esc
+        for ov in overlays:
+            ov.picked.connect(on_pick)
+            ov.copyOnly.connect(on_copy_only)
+            ov.cancelled.connect(on_cancel)
+            # Keep the overlays hidden until the screenshot exists; otherwise
+            # the capture tool would record these windows instead of the
+            # desktop.
+            ov.hide()
+            # Esc must work even if KWin refuses us keyboard focus, so grab
+            # the key at application level rather than relying on keyPressEvent
+            esc = QShortcut(QKeySequence(Qt.Key.Key_Escape), ov)
+            esc.setContext(Qt.ShortcutContext.ApplicationShortcut)
+            esc.activated.connect(on_cancel)
+            ov._esc_shortcut = esc
 
         def _focus():
-            ov.raise_()
-            ov.activateWindow()
-            ov.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
-            ov.update()
+            for o in overlays:
+                o.raise_()
+                o.activateWindow()
+                o.update()
+            cursor_screen = QGuiApplication.screenAt(QCursor.pos())
+            primary = next((o for o in overlays
+                            if o.screen() is cursor_screen), overlays[0])
+            primary.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
         QTimer.singleShot(0, _focus)
         QTimer.singleShot(180, _focus)
 
@@ -4468,7 +4662,6 @@ def main():
         _SCANNERS.add(capture_worker)
         capture_worker.finished.connect(lambda: _SCANNERS.discard(capture_worker))
         capture_worker.start()
-
     def _poll_relaunch():
         if not _RELAUNCH_REQUESTS.empty():
             _RELAUNCH_REQUESTS.get_nowait()

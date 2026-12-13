@@ -519,7 +519,7 @@ Environment:
 | `KCIRCLE_NO_BYPASS_WM` | `1` to drop `BypassWindowManagerHint` from the capture overlay (X11 only — it is already off on Wayland) |
 | `KCIRCLE_NO_FULLSCREEN` | `1` to use an always-on-top window instead of a real fullscreen one; only useful if a compositor mishandles fullscreen |
 | `KCIRCLE_NO_SNAP` | `1` to disable the tap and scribble-to-search detection |
-| `KCIRCLE_ALLOW_MIXED_DPI` | `1` to attempt a mixed-DPI / non-rectangular multi-monitor layout anyway (selections may be misaligned); by default such layouts are rejected with a tray error |
+| `KCIRCLE_ALLOW_MIXED_DPI` | `1` to use the legacy single spanning overlay instead of per-screen overlays (selections may be misaligned on mixed-DPI layouts) |
 
 Debug logging records the selection region, the crop size, how much of the
 upload the mask covers, and which file is sent to Google — enough to diagnose
@@ -632,7 +632,7 @@ hand and see that icon, add the line.
 
 ## Tests
 
-A local matrix of 358 checks covers every scope, shape and user-agent
+A local matrix of 373 checks covers every scope, shape and user-agent
 combination, and asserts the invariants that have actually broken:
 
 - a selection never uploads the whole screenshot, and the visual tab never
@@ -692,14 +692,15 @@ official feature does.
 
 - Wayland only. No X11 support.
 - Capture depends on `spectacle`, so it is Plasma-specific.
-- One fullscreen overlay spans every output, assuming a uniform scale. On
-  mixed-DPI or non-rectangular multi-monitor layouts cannot be mapped by
-  one spanning overlay, so they are rejected with a tray error (override
-  with `KCIRCLE_ALLOW_MIXED_DPI=1`, accepting possible misalignment); a
-  capture whose aspect ratio does not match the screen geometry is likewise
-  rejected rather than silently stretched across every output. Per-output
-  overlays are the proper fix and remain future work — they need per-output
-  capture slices that cannot be validated without mixed-DPI hardware.
+- Multi-monitor uses one fullscreen overlay per output, each showing its
+  own slice of the capture at that output's scale, so mixed-DPI layouts map
+  correctly. Slice offsets are derived from the display layout and validated
+  against the actual capture size; if they cannot be validated (unusual
+  compositor stitching), the capture is rejected with a tray error — set
+  `KCIRCLE_ALLOW_MIXED_DPI=1` for the legacy single spanning overlay there,
+  accepting possible misalignment. A capture whose aspect ratio does not
+  match the screen geometry is likewise rejected rather than silently
+  stretched.
 - Results require network access; QR/barcode decoding is the offline-capable
   path and survives a failed search.
 - Google's endpoints are unofficial and may change without notice.
