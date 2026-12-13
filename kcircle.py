@@ -367,6 +367,59 @@ def webengine_is_healthy(force: bool = False) -> bool:
         _cache_webengine(ok)
     return ok
 
+
+# The probe above spawns Chromium in a subprocess and can take seconds on a
+# cold cache. Running it synchronously inside show_panel froze the GUI
+# thread for its whole duration (up to the 20 s timeout on a hang). It now
+# runs on a background thread started at app startup / first capture, so by
+# the time the user finishes drawing the verdict is normally already in.
+# show_panel only waits for a probe that is still running (instant pick on
+# a cold cache), which is strictly less blocking than before.
+_WEBENGINE_VERDICT = None
+_WEBENGINE_DONE = threading.Event()
+_WEBENGINE_LOCK = threading.Lock()
+_WEBENGINE_STARTED = False
+
+
+def _start_webengine_probe() -> None:
+    """Kick off the subprocess probe in the background, at most once."""
+    global _WEBENGINE_STARTED, _WEBENGINE_VERDICT
+    if not HAVE_WEBENGINE or os.environ.get("KCIRCLE_REPROBE") == "1":
+        return
+    with _WEBENGINE_LOCK:
+        if _WEBENGINE_STARTED or _WEBENGINE_VERDICT is not None:
+            return
+        _WEBENGINE_STARTED = True
+
+    def _run():
+        global _WEBENGINE_VERDICT
+        try:
+            _WEBENGINE_VERDICT = webengine_is_healthy()
+        except Exception:                            # noqa: BLE001
+            _WEBENGINE_VERDICT = False
+        _WEBENGINE_DONE.set()
+
+    threading.Thread(target=_run, name="kcircle-webengine-probe",
+                     daemon=True).start()
+
+
+def _webengine_verdict(timeout=25.0):
+    """True/False once known; None only if still unknown after `timeout`.
+
+    KCIRCLE_REPROBE=1 bypasses the background verdict and probes
+    synchronously, exactly as before.
+    """
+    if not HAVE_WEBENGINE:
+        return False
+    if os.environ.get("KCIRCLE_REPROBE") == "1":
+        return webengine_is_healthy()
+    if _WEBENGINE_VERDICT is not None:
+        return _WEBENGINE_VERDICT
+    _start_webengine_probe()
+    _WEBENGINE_DONE.wait(timeout)
+    return _WEBENGINE_VERDICT
+
+
 def _log_path():
     return os.path.join(_config_dir(), "kcircle.log")
 
@@ -489,6 +542,38 @@ def _virtual_desktop() -> QRect:
     for s in screens[1:]:
         rect = rect.united(s.geometry())
     return rect
+
+
+def _mixed_scale_reason(screens=None):
+    """Why the single spanning overlay cannot map this layout, or None.
+
+    One fullscreen window stretched over the united geometry with one
+    affine normalised->device mapping is only correct when every output
+    shares one scale factor and the outputs tile a rectangle. Mixed DPI
+    (e.g. 1920@1.0 beside 2560@1.5) shifts every selection on the
+    differently-scaled output by hundreds of device pixels, and an
+    L-shaped layout invents gap rectangles that correspond to no pixels.
+    Both are now rejected explicitly (see KCIRCLE_ALLOW_MIXED_DPI) rather
+    than silently cropping the wrong region. Per-screen overlays are the
+    proper fix and are left as future work: they need per-output capture
+    slices that cannot be validated without mixed-DPI hardware.
+    """
+    if screens is None:
+        screens = QGuiApplication.screens()
+    if len(screens) < 2:
+        return None
+    scales = sorted({round(float(s.devicePixelRatio()), 3) for s in screens})
+    if len(scales) > 1:
+        return f"outputs have different scale factors {scales}"
+    rects = [QRect(s.geometry()) for s in screens]
+    union = rects[0]
+    total = 0
+    for r in rects:
+        union = union.united(r)
+        total += r.width() * r.height()
+    if total != union.width() * union.height():
+        return "outputs do not tile a rectangle (gap/overlap regions exist)"
+    return None
 
 
 def _capture_ratio(shot_path, desktop=None) -> float:
@@ -4147,6 +4232,19 @@ def main():
             nonlocal shot
             shot = shot_path
             logg.info("captured scope=%s -> %s", scope, shot_path)
+            # Mixed-scale layouts cannot be mapped by one spanning overlay
+            # (see _mixed_scale_reason): fail loudly instead of cropping the
+            # wrong region, unless the user explicitly opts into the legacy
+            # approximate mapping with KCIRCLE_ALLOW_MIXED_DPI=1.
+            if scope == "select" \
+                    and os.environ.get("KCIRCLE_ALLOW_MIXED_DPI") != "1":
+                reason = _mixed_scale_reason()
+                if reason:
+                    on_capture_failed(
+                        f"unsupported display layout: {reason}. "
+                        "Set KCIRCLE_ALLOW_MIXED_DPI=1 to try anyway "
+                        "(selections may be misaligned).")
+                    return
             # Validate the frame against the overlay geometry before showing
             # anything: a primary-only or undecodable capture must fail
             # loudly here, not stretch silently across every output. Only
@@ -4201,7 +4299,10 @@ def main():
             # Chromium and take seconds, but copy-only never needs a panel or
             # browser, so defer it until a result panel is actually required.
             global HAVE_WEBENGINE
-            if HAVE_WEBENGINE and not webengine_is_healthy():
+            # Background verdict (started at startup/first capture); only an
+            # instant pick on a cold cache waits here, and only for a probe
+            # already running off-thread.
+            if HAVE_WEBENGINE and _webengine_verdict() is not True:
                 logg.warning("QtWebEngine is installed but crashes on this system "
                              "(likely a PyQt6/Qt patch mismatch). Disabling the "
                              "Visual matches tab; OCR and translation still work.")
@@ -4422,6 +4523,7 @@ def main():
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
 
+    _start_webengine_probe()
     QTimer.singleShot(60, begin_capture)
     sys.exit(app.exec())
 

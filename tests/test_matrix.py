@@ -18,7 +18,7 @@ import shutil
 import sys
 import tempfile
 
-from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt, QUrl
+from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, Qt, QUrl
 from PyQt6.QtGui import QMouseEvent
 from PyQt6.QtWidgets import QApplication
 
@@ -739,14 +739,14 @@ def test_launching_always_captures():
     check('old_overlay = state["overlay"]' in src
           and 'old_overlay.close()' in src,
           "a relaunch replaces an active selection instead of reusing it")
-    check(src.index('def _try_handoff') < src.index('webengine_is_healthy()'),
-          "relaunch IPC is checked before the slow WebEngine probe")
+    check(src.index('def _try_handoff') < src.rindex('_start_webengine_probe()'),
+          "relaunch IPC is checked before the slow WebEngine probe starts")
     check('could not claim the single-instance marker' in src,
           "a failed claim falls through to a clean error")
     panel_start = src.index('def show_panel(')
     panel_end = src.index('old = state["panel"]', panel_start)
-    check('webengine_is_healthy()' in src[panel_start:panel_end],
-          "WebEngine probing is deferred until a results panel is needed")
+    check('_webengine_verdict()' in src[panel_start:panel_end],
+          "the WebEngine verdict is consulted only when a panel is needed")
 
 
 def test_launcher_fast_relay():
@@ -1647,6 +1647,68 @@ def test_panel_nav_and_teardown():
           "a destroying close runs teardown and emits finished")
 
 
+def test_mixed_scale_guard():
+    print("\n== mixed-scale / non-rectangular layout guard ==")
+
+    class _FakeScreen:
+        def __init__(self, x, y, w, h, dpr):
+            self._g = QRect(x, y, w, h)
+            self._d = dpr
+
+        def geometry(self):
+            return self._g
+
+        def devicePixelRatio(self):
+            return self._d
+
+    check(k._mixed_scale_reason([_FakeScreen(0, 0, 1920, 1080, 1.5)]) is None,
+          "a single screen is always mappable")
+    check(k._mixed_scale_reason([
+        _FakeScreen(0, 0, 1920, 1080, 1.0),
+        _FakeScreen(1920, 0, 1920, 1080, 1.0),
+    ]) is None, "two same-scale outputs tiling a rectangle are mappable")
+    reason = k._mixed_scale_reason([
+        _FakeScreen(0, 0, 1920, 1080, 1.0),
+        _FakeScreen(1920, 0, 1707, 960, 1.5),
+    ])
+    check(bool(reason) and "scale" in reason,
+          "mixed-DPI outputs are rejected with a scale reason")
+    reason = k._mixed_scale_reason([
+        _FakeScreen(0, 0, 1920, 1080, 1.0),
+        _FakeScreen(0, 1080, 960, 1080, 1.0),
+    ])
+    check(bool(reason) and "rectangle" in reason,
+          "an L-shaped (gap) layout is rejected with a rectangle reason")
+    src = open("kcircle.py").read()
+    captured = src[src.index("def on_captured"):src.index("def on_captured") + 3000]
+    check("_mixed_scale_reason()" in captured
+          and "KCIRCLE_ALLOW_MIXED_DPI" in captured,
+          "the capture flow consults the guard (with the opt-out env var)")
+
+
+def test_webengine_probe_background():
+    print("\n== WebEngine probe runs off the GUI thread ==")
+    saved = (k._WEBENGINE_VERDICT, k._WEBENGINE_STARTED,
+             k.webengine_is_healthy)
+    k._WEBENGINE_VERDICT = None
+    k._WEBENGINE_STARTED = False
+    k._WEBENGINE_DONE.clear()
+    k.webengine_is_healthy = lambda force=False: True
+    try:
+        k._start_webengine_probe()
+        verdict = k._webengine_verdict(timeout=5)
+        check(verdict is True,
+              "the background probe delivers its verdict off-thread")
+        k._start_webengine_probe()
+        check(k._WEBENGINE_STARTED,
+              "a second probe start is a no-op")
+    finally:
+        (k._WEBENGINE_VERDICT, k._WEBENGINE_STARTED,
+         k.webengine_is_healthy) = saved
+        if not saved[1]:
+            k._WEBENGINE_DONE.clear()
+
+
 def test_scribble_slash_no_snap():
     print("\n== a diagonal slash does not snap ==")
     ov = new_overlay(object_scene(), "lasso")
@@ -1871,6 +1933,8 @@ def main():
     test_capture_rejects_truncated_png()
     test_lens_worker_partial_survives_failure()
     test_panel_nav_and_teardown()
+    test_mixed_scale_guard()
+    test_webengine_probe_background()
     test_scribble_slash_no_snap()
     print(f"\n{checks - len(fails)}/{checks} checks passed")
     if fails:
