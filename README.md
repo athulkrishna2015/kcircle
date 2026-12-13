@@ -60,7 +60,7 @@ Visual matches on one bar, in a single header.
 - **Browse the results, don't just stare at them.** Back, forward, reload, a
   history dropdown of every URL visited in the panel, an editable URL bar, and
   the standard right-click menu — save a page, copy a link address, open a link
-  in a new tab.
+  in a new tab, or open the page in your real browser.
 - **Text in any language.** Scribble over a run of text and it is read by
   Google's own OCR server-side, so every script and font works and your CPU
   does nothing. The result is selectable and copyable.
@@ -69,7 +69,9 @@ Visual matches on one bar, in a single header.
   because silently replacing the clipboard can lose work.
 - **QR codes and barcodes** are decoded locally and shown above the OCR text.
   Install the optional decoder with `uv pip install zxing-cpp` (or the `qr`
-  extra); without it QR images are still searched as pictures.
+  extra); without it QR images are still searched as pictures. A decoded code
+  is shown (and copyable) even if the network search then fails — it never
+  needed the network.
 - **Tap to search.** The screen is scanned while the overlay opens and the
   objects on it are outlined. A single click selects whatever is under the
   cursor — the same gesture as Circle to Search, where you tap the boots and
@@ -629,7 +631,7 @@ hand and see that icon, add the line.
 
 ## Tests
 
-A local matrix of 312 checks covers every scope, shape and user-agent
+A local matrix of 351 checks covers every scope, shape and user-agent
 combination, and asserts the invariants that have actually broken:
 
 - a selection never uploads the whole screenshot, and the visual tab never
@@ -689,7 +691,12 @@ official feature does.
 
 - Wayland only. No X11 support.
 - Capture depends on `spectacle`, so it is Plasma-specific.
-- Results require network access; OCR is the only offline-capable path.
+- One fullscreen overlay spans every output, assuming a uniform scale. On
+  mixed-DPI multi-monitor setups selections can misalign; a capture whose
+  aspect ratio does not match the screen geometry is now rejected with a tray
+  error rather than silently stretched across every output.
+- Results require network access; QR/barcode decoding is the offline-capable
+  path and survives a failed search.
 - Google's endpoints are unofficial and may change without notice.
 - The selection is a rectangle, ellipse or freehand lasso — not the pressure-
   or curvature-aware stroke of the Android original.

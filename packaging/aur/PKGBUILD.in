@@ -12,6 +12,7 @@ depends=(
   'python-pyqt6-webengine'
   'python-pillow'
   'python-chrome-lens-py'
+  'qt6-wayland'
   'spectacle'
 )
 makedepends=(
@@ -23,7 +24,9 @@ makedepends=(
 optdepends=(
   'python-zxing-cpp: QR code and barcode decoding'
 )
-source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+# The workflow-built sdist release asset (stable bytes), not GitHub's
+# generated source archive, whose compression has changed underfoot before.
+source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
 sha256sums=('@SHA@')
 
 build() {
@@ -31,6 +34,11 @@ build() {
   # Shared-data in the wheel puts the desktop entry and icon under /usr/share
   # when installed with python-installer.
   python -m build --wheel --no-isolation
+}
+
+check() {
+  cd "$srcdir/$pkgname-$pkgver"
+  QT_QPA_PLATFORM=offscreen python tests/test_matrix.py
 }
 
 package() {

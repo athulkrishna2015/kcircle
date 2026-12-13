@@ -1,4 +1,4 @@
 PyQt6
 PyQt6-WebEngine
-chrome-lens-py
+chrome-lens-py>=3.8.2,<4
 Pillow

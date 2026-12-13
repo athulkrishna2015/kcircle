@@ -14,9 +14,10 @@ pkgbase = kcircle
 	depends = python-pyqt6-webengine
 	depends = python-pillow
 	depends = python-chrome-lens-py
+	depends = qt6-wayland
 	depends = spectacle
 	optdepends = python-zxing-cpp: QR code and barcode decoding
-	source = kcircle-@VER@.tar.gz::https://github.com/athulkrishna2015/kcircle/archive/refs/tags/v@VER@.tar.gz
+	source = kcircle-@VER@.tar.gz::https://github.com/athulkrishna2015/kcircle/releases/download/v@VER@/kcircle-@VER@.tar.gz
 	sha256sums = @SHA@
 
 pkgname = kcircle

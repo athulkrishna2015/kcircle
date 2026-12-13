@@ -149,8 +149,7 @@ def test_capture_hermetic():
     def fake_run(cmd, **kw):
         calls.append((list(cmd), dict(kw.get("env") or {})))
         out = cmd[cmd.index("-o") + 1]
-        with open(out, "wb") as fh:
-            fh.write(b"png")
+        Image.new("RGB", (8, 8), (10, 20, 30)).save(out, "PNG")
 
         class R:
             returncode = 0
@@ -193,8 +192,7 @@ def test_capture_retries():
         if attempts["n"] == 1:
             return R()                     # first attempt writes nothing
         out = cmd[cmd.index("-o") + 1]
-        with open(out, "wb") as fh:
-            fh.write(b"png")
+        Image.new("RGB", (8, 8), (10, 20, 30)).save(out, "PNG")
         return R()
 
     k.subprocess.run = flaky_run
@@ -269,7 +267,8 @@ def test_modifier_overrides(scene):
     check(ov._tmp_mode == "lasso", "free-form is what you get with no modifier")
     ov.mouseMoveEvent(ev(MOVE, (900, 640), SHIFT))
     check(ov._tmp_mode == "rect", "Shift mid-drag switches to rectangle")
-    check(ov.path == [], "the lasso stroke is dropped when constraining")
+    check(ov.path != [],
+          "the lasso stroke survives constraining (switching back restores it)")
     ov.mouseReleaseEvent(ev(RELEASE, (900, 640), SHIFT))
     sel = got.get("s")
     check(bool(sel) and sel[1] is None,
@@ -306,8 +305,8 @@ def test_modifier_overrides(scene):
           f"the circle drag is constrained square ({r.width()}x{r.height()})")
     ov.mouseReleaseEvent(ev(RELEASE, (900, 700), ALT))
     sel = got.get("s")
-    check(bool(sel) and sel[1] is None,
-          "a circle releases as a plain rectangle region")
+    check(bool(sel) and sel[1] is not None and len(sel[1]) >= 32,
+          "a circle releases with an ellipse polygon so the corners are masked out")
 
     # Shift in corner mode keeps its own meaning: square.
     ov = new_overlay(scene, "corner")
@@ -679,6 +678,9 @@ def test_minimize_keeps_the_panel():
         def _save_geometry(self):
             calls.append("save_geometry")
 
+        def isVisible(self):
+            return self.visible
+
         def __init__(self):
             self._closing = False
             self.visible = True
@@ -730,17 +732,17 @@ def test_launching_always_captures():
     for gone in ("_restore_running_instance", "SIGUSR1", "_claim_instance",
                  "_running_instance"):
         check(gone not in src, f"the {gone} no-op path is gone")
-    check('_sock.write(b"new-search")' in src,
+    check('sock.write(b"new-search")' in src,
           "a second launch asks the resident instance to start a new search")
     check("QTimer.singleShot(0, begin_capture)" in src,
           "IPC starts a new search in the resident process")
     check('old_overlay = state["overlay"]' in src
           and 'old_overlay.close()' in src,
           "a relaunch replaces an active selection instead of reusing it")
-    check(src.index('if _shm.attach():') < src.index('webengine_is_healthy()'),
+    check(src.index('def _try_handoff') < src.index('webengine_is_healthy()'),
           "relaunch IPC is checked before the slow WebEngine probe")
-    check('stale instance marker; starting a new resident process' in src,
-          "a failed handoff falls through to cold startup")
+    check('could not claim the single-instance marker' in src,
+          "a failed claim falls through to a clean error")
     panel_start = src.index('def show_panel(')
     panel_end = src.index('old = state["panel"]', panel_start)
     check('webengine_is_healthy()' in src[panel_start:panel_end],
@@ -763,13 +765,13 @@ def test_capture_is_backgrounded():
     src = open("kcircle.py").read()
     begin = src.index("def begin_capture():")
     capture = src.index("capture_worker = CaptureWorker", begin)
-    ready = src.index("ov.set_shot(shot_path)", begin)
+    ready = src.index("ov.set_shot(shot_path", begin)
     show = src.index("ov.show()", ready)
     check(ready < show and src.index("ov.hide()", begin) < capture,
           "the scan overlay stays hidden until the screenshot is ready")
     check("class CaptureWorker" in src,
           "screen capture runs on a worker thread")
-    check("ov.set_shot(shot_path)" in src,
+    check("ov.set_shot(shot_path" in src,
           "the captured frame is installed after the overlay appears")
 
 
@@ -1189,6 +1191,7 @@ class PanelStub:
     _crop_ready = k.ResultsPanel._crop_ready
     _load_results = k.ResultsPanel._load_results
     _url_go = k.ResultsPanel._url_go
+    _ensure_visual = k.ResultsPanel._ensure_visual
     cycle_scope = k.ResultsPanel.cycle_scope
     cycle_mode = k.ResultsPanel.cycle_mode
     _refresh_scope_btn = k.ResultsPanel._refresh_scope_btn
@@ -1198,6 +1201,7 @@ class PanelStub:
     toggle_autocopy = k.ResultsPanel.toggle_autocopy
     _refresh_autocopy_btn = k.ResultsPanel._refresh_autocopy_btn
     copy_text = k.ResultsPanel.copy_text
+    _footer_flash = k.ResultsPanel._footer_flash
 
 
 def new_stub(crop, ua="desktop", scope="select", mode="rect", uploaded=None):
@@ -1206,7 +1210,10 @@ def new_stub(crop, ua="desktop", scope="select", mode="rect", uploaded=None):
     t._crop = crop
     t.web = FakeWeb()
     t._uploaded_crop = uploaded
-    t.web_status = type("S", (), {"setText": lambda s, x: None})()
+    t.web_status = type("S", (), {
+        "setText": lambda s, x: None,
+        "setVisible": lambda s, v: None,
+    })()
     t.url_bar = type("B", (), {
         "_t": "",
         "text": lambda s: s._t,
@@ -1350,6 +1357,313 @@ def test_logging_idempotent():
     k.setup_logging("error")
     check(len(root.handlers) == before,
           "setup_logging does not stack handlers")
+
+
+def test_snap_off_and_pending_tap():
+    print("\n== snap gating and the fast-tap race ==")
+    ov = new_overlay(object_scene(), "rect")
+    settle(ov)
+    check(len(ov.objects) > 0, "scan delivered objects for the snap-off check")
+    ov.snap = False
+    sel = tap(ov, (390, 310))                 # centre of the left card
+    check(sel is not None, "a tap with snap off still selects something")
+    if sel:
+        rect, _ = sel
+        check((rect[2] - rect[0]) * SCREEN[0] < 200,
+              "snap off: a tap does NOT select the whole card")
+
+    # A tap landing while the scan is still pending defers instead of
+    # emitting the fallback box, then resolves against the late objects.
+    ov2 = new_overlay(object_scene(), "rect")
+    settle(ov2)
+    ov2.objects = []
+    ov2._scan_pending = True
+    got = {}
+    ov2.picked.connect(lambda s: got.__setitem__("s", s))
+    ov2.mousePressEvent(ev(PRESS, (390, 310), NONE))
+    ov2.mouseReleaseEvent(ev(RELEASE, (390, 310), NONE))
+    check("s" not in got, "tap is deferred while the scan is pending")
+    box = k.ObjectBox((0.2, 0.25, 0.35, 0.45), 0.9, "region")
+    ov2._on_objects([box])
+    check(got.get("s", (None,))[0] == box.rect,
+          "the deferred tap resolves to the scanned object")
+
+
+def test_corner_plain_and_release_modifiers(scene):
+    print("\n== corner mode and release-time modifiers ==")
+    sel = draw("corner", [(400, 300), (900, 560)], NONE, scene)
+    check(sel is not None, "a plain corner drag selects")
+    if sel:
+        region, _ = sel
+        w = (region[2] - region[0]) * SCREEN[0]
+        h = (region[3] - region[1]) * SCREEN[1]
+        check(abs(w - 500) < 3 and abs(h - 260) < 3,
+              f"plain corner is a rectangle, not forced square ({w:.0f}x{h:.0f})")
+
+    # Modifier pressed after the last move, held at release: the release
+    # event's modifiers are authoritative for the emitted shape.
+    ov = new_overlay(scene, "lasso")
+    got = {}
+    ov.picked.connect(lambda s: got.__setitem__("s", s))
+    ov.mousePressEvent(ev(PRESS, (400, 300), NONE))
+    ov.mouseMoveEvent(ev(MOVE, (700, 500), NONE))
+    check(ov._tmp_mode == "lasso", "drag starts as a lasso")
+    ov.mouseReleaseEvent(ev(RELEASE, (900, 640), SHIFT))
+    sel = got.get("s")
+    check(bool(sel) and sel[1] is None,
+          "Shift held at release (no move) emits a rectangle, not the lasso")
+    if sel:
+        region, _ = sel
+        check(abs((region[2] - region[0]) * SCREEN[0] - 501) < 2,
+              "the release-time rectangle spans the drag")
+
+
+def test_button_guards(scene):
+    print("\n== mouse button guards ==")
+    ov = new_overlay(scene, "rect")
+    mid = Qt.MouseButton.MiddleButton
+    ov.mousePressEvent(QMouseEvent(PRESS, QPointF(400, 300), mid, mid, NONE))
+    check(ov.origin is None, "a middle-button press never starts a stroke")
+
+    got = {}
+    ov.picked.connect(lambda s: got.__setitem__("s", s))
+    ov.mousePressEvent(ev(PRESS, (400, 300), NONE))
+    ov.mouseMoveEvent(ev(MOVE, (700, 500), NONE))
+    ov.mouseReleaseEvent(QMouseEvent(
+        RELEASE, QPointF(900, 640), mid, Qt.MouseButton.NoButton, NONE))
+    check(ov.origin is not None and "s" not in got,
+          "a middle-button release does not end an active stroke")
+    ov.mouseReleaseEvent(ev(RELEASE, (900, 640), NONE))
+    check("s" in got, "the left-button release ends the stroke normally")
+
+
+def test_tap_box_is_square():
+    print("\n== tap fallback box geometry ==")
+    ov = new_overlay(_blank_scene(), "rect")
+    settle(ov)
+    sel = tap(ov, (800, 450))
+    check(sel is not None, "a tap on empty space still selects something")
+    if sel:
+        rect, _ = sel
+        w = (rect[2] - rect[0]) * SCREEN[0]
+        h = (rect[3] - rect[1]) * SCREEN[1]
+        check(abs(w - h) < 2,
+              f"the fallback box is square in pixels ({w:.0f}x{h:.0f})")
+
+
+def test_crop_mask_edges():
+    print("\n== crop mask edge cases ==")
+    d = tempfile.mkdtemp(prefix="kcircle-crop-")
+    shot = os.path.join(d, "shot.png")
+    Image.new("RGB", (400, 300), (200, 100, 50)).save(shot)
+    saved = k._tmpdir
+    k._tmpdir = d
+    try:
+        # Collinear polygon (zero enclosed area): must fall back to the
+        # opaque rectangle, not upload an alpha-blank image.
+        out = k.crop_region(shot, (0.1, 0.1, 0.9, 0.9),
+                            [(0.15, 0.15), (0.5, 0.5), (0.85, 0.85)])
+        im = Image.open(out)
+        check(im.mode == "RGB",
+              "degenerate lasso falls back to an opaque rectangle crop")
+        poly = k._ellipse_poly((0.25, 0.25, 0.75, 0.75))
+        out2 = k.crop_region(shot, (0.25, 0.25, 0.75, 0.75), poly)
+        im2 = Image.open(out2).convert("RGBA")
+        check(im2.getpixel((2, 2))[3] == 0
+              and im2.getpixel((100, 75))[3] == 255,
+              "ellipse crop masks the corners and keeps the centre")
+        out3 = k.crop_region(shot, (0.75, 0.75, 0.25, 0.25), None)
+        check(os.path.exists(out3), "an inverted region is sorted, not empty")
+        raised = False
+        try:
+            k.crop_region(shot, (0.0, 0.0, float("nan"), 0.5), None)
+        except RuntimeError:
+            raised = True
+        check(raised, "a non-finite region is rejected")
+    finally:
+        k._tmpdir = saved
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_corrupt_config():
+    print("\n== corrupt config handling ==")
+    d = tempfile.mkdtemp(prefix="kcircle-cfg-")
+    saved = k._settings_path
+    k._settings_path = lambda: os.path.join(d, "settings.json")
+    try:
+        with open(k._settings_path(), "w") as fh:
+            fh.write("[]")
+        check(k.load_settings() == {}, "non-dict settings JSON becomes {}")
+        with open(k._settings_path(), "w") as fh:
+            fh.write('{"ua": [], "snap": "false", "autocopy": true}')
+        data = k.load_settings()
+        check(data.get("ua") == "desktop",
+              "an unhashable/corrupt ua falls back to desktop")
+        check(data.get("snap") is False,
+              'the string "false" does not enable snap')
+        check(data.get("autocopy") is True, "a literal true stays true")
+        with open(k._settings_path(), "w") as fh:
+            fh.write("not json at all")
+        check(k.load_settings() == {}, "garbage settings become {}")
+    finally:
+        k._settings_path = saved
+        shutil.rmtree(d, ignore_errors=True)
+    check(k.clamp_panel_size("abc", None) == (k.PANEL_W, k.PANEL_H),
+          "garbage panel size falls back to the default")
+    check(k.clamp_panel_size(float("nan"), float("inf"))
+          == (k.PANEL_W, k.PANEL_H),
+          "NaN/inf panel size falls back to the default")
+
+
+def test_copy_empty_preserves_clipboard():
+    print("\n== empty copy leaves the clipboard alone ==")
+    t = new_stub(None)
+    t._barcodes = []
+    t._ocr = ""
+    t._translated = ""
+    QApplication.clipboard().setText("keep-me")
+    t.copy_text()
+    check(QApplication.clipboard().text() == "keep-me",
+          "Copy with no result does not wipe the clipboard")
+    t._ocr = "hello"
+    t.copy_text()
+    check(QApplication.clipboard().text() == "hello",
+          "Copy with a result still copies it")
+
+
+def test_log_env_resolution():
+    print("\n== KCIRCLE_LOG level/path resolution ==")
+    saved = os.environ.get("KCIRCLE_LOG")
+    try:
+        os.environ["KCIRCLE_LOG"] = "debug"
+        lvl, path = k._log_level_and_path("info")
+        check(lvl == logging.DEBUG and path.endswith("kcircle.log"),
+              "KCIRCLE_LOG=debug means the default file at DEBUG")
+        os.environ["KCIRCLE_LOG"] = "/tmp/opencode/custom/kc.log"
+        lvl, path = k._log_level_and_path("info")
+        check(path == "/tmp/opencode/custom/kc.log" and lvl == logging.INFO,
+              "KCIRCLE_LOG=<path> overrides the file (documented behaviour)")
+    finally:
+        if saved is None:
+            os.environ.pop("KCIRCLE_LOG", None)
+        else:
+            os.environ["KCIRCLE_LOG"] = saved
+
+
+def test_capture_rejects_truncated_png():
+    print("\n== capture rejects a truncated PNG ==")
+    d = tempfile.mkdtemp(prefix="kcircle-capx-")
+    saved = (k._tmpdir, k.subprocess.run, k.shutil.which)
+    k._tmpdir = d
+    k.shutil.which = lambda name: "/usr/bin/" + name
+    attempts = {"n": 0}
+
+    def fake_run(cmd, **kw):
+        attempts["n"] += 1
+        out = cmd[cmd.index("-o") + 1]
+        with open(out, "wb") as fh:
+            fh.write(b"\x89PNG\r\n\x1a\n" + b"partial-garbage")
+
+        class R:
+            returncode = 0
+            stderr = b""
+            stdout = b""
+        return R()
+
+    k.subprocess.run = fake_run
+    raised = False
+    try:
+        try:
+            k.capture("select")
+        except RuntimeError:
+            raised = True
+    finally:
+        k._tmpdir, k.subprocess.run, k.shutil.which = saved
+        shutil.rmtree(d, ignore_errors=True)
+    check(raised and attempts["n"] == 2,
+          "a header-only PNG is rejected, retried once, then fails")
+
+
+def test_lens_worker_partial_survives_failure():
+    print("\n== a decoded QR survives a failed Lens request ==")
+    import chrome_lens_py
+
+    class FakeAPI:
+        def __init__(self, **kw):
+            pass
+
+        async def process_image(self, *a, **kw):
+            raise RuntimeError("boom-429")
+
+        async def aclose(self):
+            pass
+
+    d = tempfile.mkdtemp(prefix="kcircle-lens-")
+    crop = os.path.join(d, "crop.png")
+    Image.new("RGB", (32, 32), (1, 2, 3)).save(crop)
+    saved = (chrome_lens_py.LensAPI, k.crop_region, k.decode_barcodes)
+    chrome_lens_py.LensAPI = FakeAPI
+    k.crop_region = lambda *a, **kw: crop
+    k.decode_barcodes = lambda p: [("BarcodeFormat.QRCode",
+                                     "https://example.com")]
+    partials, failed = [], []
+    try:
+        w = k.LensWorker("shot.png", (0, 0, 1, 1), None)
+        w.partial.connect(partials.append)
+        w.failed.connect(failed.append)
+        w.run()
+    finally:
+        chrome_lens_py.LensAPI, k.crop_region, k.decode_barcodes = saved
+        shutil.rmtree(d, ignore_errors=True)
+    check(len(partials) == 2 and "_error" not in partials[0]
+          and partials[0]["_barcodes"]
+          and partials[0]["_crop"] == crop,
+          "crop + decoded QR are emitted before the network call")
+    check(partials[1].get("_error", "").endswith("boom-429")
+          and partials[1]["_barcodes"],
+          "the failure partial still carries the decoded QR")
+    check(bool(failed) and "boom-429" in failed[0],
+          "the failure is still signalled as failed")
+
+
+def test_panel_nav_and_teardown():
+    print("\n== panel navigation enablement and teardown ==")
+    if not k.HAVE_WEBENGINE:
+        check(True, "webengine missing - nav/teardown checks skipped")
+        return
+    panel = _panel_at(460)
+    panel._nav_state()
+    check(panel.hist_btn.isEnabled(),
+          "the history button is enabled once a web view exists")
+    check(panel.reload_btn.isEnabled(),
+          "reload is enabled (the retry path after a failed load)")
+    seen = []
+    panel.finished.connect(
+        lambda: seen.append((panel._closing,
+                             getattr(panel, "_torn_down", False))))
+    panel._destroying = True
+    panel.close()
+    check(seen and seen[0] == (True, True),
+          "a destroying close runs teardown and emits finished")
+
+
+def test_scribble_slash_no_snap():
+    print("\n== a diagonal slash does not snap ==")
+    ov = new_overlay(object_scene(), "lasso")
+    settle(ov)
+    ov.snap = True
+    check(len(ov.objects) > 0, "objects present for the slash check")
+    got = {}
+    ov.picked.connect(lambda s: got.__setitem__("s", s))
+    ov.mousePressEvent(ev(PRESS, (150, 120), NONE))
+    ov.mouseMoveEvent(ev(MOVE, (275, 220), NONE))
+    ov.mouseMoveEvent(ev(MOVE, (400, 320), NONE))
+    ov.mouseMoveEvent(ev(MOVE, (525, 420), NONE))
+    ov.mouseMoveEvent(ev(MOVE, (650, 520), NONE))
+    ov.mouseReleaseEvent(ev(RELEASE, (650, 520), NONE))
+    sel = got.get("s")
+    check(bool(sel) and sel[1] is not None,
+          "a slash across a card is honoured as drawn, not snapped to it")
 
 
 # ----------------------------------------------------------------- CSS
@@ -1546,6 +1860,18 @@ def main():
     test_geometry_clamp()
     test_config_dir()
     test_logging_idempotent()
+    test_snap_off_and_pending_tap()
+    test_corner_plain_and_release_modifiers(scene)
+    test_button_guards(scene)
+    test_tap_box_is_square()
+    test_crop_mask_edges()
+    test_corrupt_config()
+    test_copy_empty_preserves_clipboard()
+    test_log_env_resolution()
+    test_capture_rejects_truncated_png()
+    test_lens_worker_partial_survives_failure()
+    test_panel_nav_and_teardown()
+    test_scribble_slash_no_snap()
     print(f"\n{checks - len(fails)}/{checks} checks passed")
     if fails:
         print("FAILURES:")

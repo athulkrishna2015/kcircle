@@ -152,7 +152,7 @@ qr = [
 
 [package.metadata]
 requires-dist = [
-    { name = "chrome-lens-py" },
+    { name = "chrome-lens-py", specifier = ">=3.8.2,<4" },
     { name = "pillow" },
     { name = "pyqt6" },
     { name = "pyqt6-webengine" },
