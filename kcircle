@@ -58,7 +58,7 @@ fi
 if [[ -z "${QT_QPA_PLATFORM:-}" && -n "${WAYLAND_DISPLAY:-}" ]]; then
     # Fallback chain: hard-pinning "wayland" alone removed Qt's xcb fallback
     # when the Wayland plugin is missing or broken.
-    export QT_QPA_PLATFORM=wayland;xcb
+    export QT_QPA_PLATFORM="wayland;xcb"
 fi
 
 exec "$DIR/.venv/bin/python" "$DIR/kcircle.py" "$@"
