@@ -23,6 +23,13 @@ from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, Qt, QUrl
 from PyQt6.QtGui import QKeyEvent, QMouseEvent
 from PyQt6.QtWidgets import QApplication
 
+# Windows consoles default to cp1252; check labels contain Unicode glyphs.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _SRC = os.path.join(_ROOT, "src")
 if os.path.isdir(_SRC) and _SRC not in sys.path:
