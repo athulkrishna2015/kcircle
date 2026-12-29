@@ -177,6 +177,8 @@ def test_capture_hermetic():
         return R()
 
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    saved_backend = os.environ.get("KCIRCLE_CAPTURE_BACKEND")
+    os.environ["KCIRCLE_CAPTURE_BACKEND"] = "spectacle"
     k_capture.subprocess.run = fake_run
     try:
         p1 = k.capture("select")
@@ -190,6 +192,10 @@ def test_capture_hermetic():
     finally:
         k_config._tmpdir, k_capture.subprocess.run, k_capture.shutil.which = saved
         os.environ.pop("QT_QPA_PLATFORM", None)
+        if saved_backend is None:
+            os.environ.pop("KCIRCLE_CAPTURE_BACKEND", None)
+        else:
+            os.environ["KCIRCLE_CAPTURE_BACKEND"] = saved_backend
         shutil.rmtree(d, ignore_errors=True)
 
 
@@ -217,12 +223,18 @@ def test_capture_retries():
         return R()
 
     k_capture.subprocess.run = flaky_run
+    saved_backend = os.environ.get("KCIRCLE_CAPTURE_BACKEND")
+    os.environ["KCIRCLE_CAPTURE_BACKEND"] = "spectacle"
     try:
         p = k.capture("window")
         check(attempts["n"] == 2 and os.path.exists(p),
               "a missing first attempt is retried before failing")
     finally:
         k_config._tmpdir, k_capture.subprocess.run, k_capture.shutil.which = saved
+        if saved_backend is None:
+            os.environ.pop("KCIRCLE_CAPTURE_BACKEND", None)
+        else:
+            os.environ["KCIRCLE_CAPTURE_BACKEND"] = saved_backend
         shutil.rmtree(d, ignore_errors=True)
 
 
@@ -1600,6 +1612,8 @@ def test_capture_rejects_truncated_png():
         return R()
 
     k_capture.subprocess.run = fake_run
+    saved_backend = os.environ.get("KCIRCLE_CAPTURE_BACKEND")
+    os.environ["KCIRCLE_CAPTURE_BACKEND"] = "spectacle"
     raised = False
     try:
         try:
@@ -1608,6 +1622,10 @@ def test_capture_rejects_truncated_png():
             raised = True
     finally:
         k_config._tmpdir, k_capture.subprocess.run, k_capture.shutil.which = saved
+        if saved_backend is None:
+            os.environ.pop("KCIRCLE_CAPTURE_BACKEND", None)
+        else:
+            os.environ["KCIRCLE_CAPTURE_BACKEND"] = saved_backend
         shutil.rmtree(d, ignore_errors=True)
     check(raised and attempts["n"] == 2,
           "a header-only PNG is rejected, retried once, then fails")
@@ -2311,6 +2329,10 @@ def test_capture_fallback_and_custom_cmd():
         return R()
 
     k_capture.subprocess.run = fallback_run
+    saved_detect = k_capture.detect_capture_backends
+    k_capture.detect_capture_backends = lambda *a, **kw: [
+        "gnome-screenshot", "flameshot",
+    ]
     try:
         out = k.capture("select")
         check(
@@ -2345,6 +2367,7 @@ def test_capture_fallback_and_custom_cmd():
             "KCIRCLE_CAPTURE_CMD substitutes {scope} and {out} safely",
         )
     finally:
+        k_capture.detect_capture_backends = saved_detect
         k_config._tmpdir, k_capture.subprocess.run, k_capture.shutil.which = saved[:3]
         for key, val in (
             ("XDG_CURRENT_DESKTOP", saved[3]),
