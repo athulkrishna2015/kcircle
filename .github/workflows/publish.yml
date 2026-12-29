@@ -111,7 +111,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # Oldest supported runner: PyInstaller bundles system libs, so
+          # building on ubuntu-latest (glibc 2.43) produces a binary that
+          # fails on LTS distros with "GLIBC_2.43 not found".
+          - os: ubuntu-22.04
             target: linux-x86_64
             archive: tar.gz
           - os: macos-latest
