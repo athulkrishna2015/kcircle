@@ -114,7 +114,7 @@ jobs:
           - os: ubuntu-latest
             target: linux-x86_64
             archive: tar.gz
-          - os: macos-14
+          - os: macos-latest
             target: macos-arm64
             archive: zip
           - os: windows-latest
@@ -176,8 +176,10 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           $ErrorActionPreference = 'Stop'
-          & .\dist\kcircle\kcircle.exe --version
-          if ($LASTEXITCODE -ne 0) { throw "kcircle.exe --version failed with exit code $LASTEXITCODE" }
+          # GUI-subsystem exe: pwsh does not wait for it, so $LASTEXITCODE
+          # is unset. Start-Process -Wait gives the real exit code.
+          $proc = Start-Process -FilePath .\dist\kcircle\kcircle.exe -ArgumentList '--version' -Wait -PassThru -NoNewWindow
+          if ($proc.ExitCode -ne 0) { throw "kcircle.exe --version failed with exit code $($proc.ExitCode)" }
           New-Item -ItemType Directory -Force -Path bin-out | Out-Null
           Copy-Item LICENSE -Destination dist\kcircle\
           Compress-Archive -Path dist\kcircle -DestinationPath "bin-out/kcircle-$($env:VERSION)-$($env:TARGET).zip"
