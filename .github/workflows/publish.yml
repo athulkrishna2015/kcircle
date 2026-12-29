@@ -15,8 +15,6 @@ jobs:
   build:
     name: Build distributions and AUR files
     runs-on: ubuntu-latest
-    permissions:
-      contents: write          # create the GitHub release
     outputs:
       version: ${{ steps.meta.outputs.version }}
       sha: ${{ steps.meta.outputs.sha }}
@@ -93,29 +91,6 @@ jobs:
           # non-dot alias keeps a usable file for anyone submitting by hand.
           cp aur-out/.SRCINFO aur-out/SRCINFO
 
-      - name: Build checksum manifest
-        run: |
-          set -euo pipefail
-          # Write OUTSIDE dist/: pypa/gh-action-pypi-publish scans the whole
-          # packages-dir and rejects anything that is not a wheel or sdist,
-          # which failed on SHA256SUMS.txt.
-          sha256sum dist/* > "${GITHUB_WORKSPACE}/SHA256SUMS.txt"
-          cat "${GITHUB_WORKSPACE}/SHA256SUMS.txt"
-
-      - name: Publish GitHub release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          # Explicit paths: a shell glob does not match the hidden .SRCINFO,
-          # and a bare directory picked up stray default.* artifacts.
-          files: |
-            dist/*.whl
-            dist/*.tar.gz
-            SHA256SUMS.txt
-            aur-out/PKGBUILD
-            aur-out/.SRCINFO
-            aur-out/SRCINFO
-          generate_release_notes: true
-
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: distributions
@@ -128,9 +103,135 @@ jobs:
           # would silently never reach the AUR push.
           include-hidden-files: true
 
+  build-binaries:
+    name: Build binary (${{ matrix.target }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            archive: tar.gz
+          - os: macos-14
+            target: macos-arm64
+            archive: zip
+          - os: windows-latest
+            target: windows-x86_64
+            archive: zip
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+
+      - name: Install Qt runtime libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            libegl1 libgl1 libxkbcommon-x11-0 libfontconfig1 \
+            libxcb-cursor0 libdbus-1-3 || true
+
+      - name: Sync dependencies and install PyInstaller
+        run: |
+          uv sync --frozen
+          uv pip install pyinstaller
+
+      - name: Run headless tests on target OS
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: uv run python tests/test_matrix.py
+
+      - name: Build standalone binary with PyInstaller
+        run: uv run pyinstaller --clean --noconfirm packaging/pyinstaller/kcircle.spec
+
+      - name: Package Linux archive
+        if: runner.os == 'Linux'
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          ./dist/kcircle/kcircle --version
+          mkdir -p bin-out
+          cp LICENSE kcircle.desktop kcircle.svg dist/kcircle/
+          tar -C dist -czf "bin-out/kcircle-${VERSION}-${TARGET}.tar.gz" kcircle
+
+      - name: Package macOS app bundle
+        if: runner.os == 'macOS'
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          ./dist/kcircle.app/Contents/MacOS/kcircle --version
+          mkdir -p bin-out
+          ditto -c -k --sequesterRsrc --keepParent dist/kcircle.app "bin-out/kcircle-${VERSION}-${TARGET}.zip"
+
+      - name: Package Windows zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\dist\kcircle\kcircle.exe --version
+          New-Item -ItemType Directory -Force -Path bin-out | Out-Null
+          Copy-Item LICENSE -Destination dist\kcircle\
+          Compress-Archive -Path dist\kcircle -DestinationPath "bin-out/kcircle-$($env:VERSION)-$($env:TARGET).zip"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: bin-out/
+
+  release:
+    name: Publish GitHub release
+    needs: [build, build-binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: distributions
+          path: release-assets/dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: aur-files
+          path: release-assets/aur
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: binary-*
+          merge-multiple: true
+          path: release-assets/binaries
+
+      - name: Build checksum manifest
+        run: |
+          set -euo pipefail
+          (
+            cd release-assets
+            sha256sum dist/* binaries/* > "${GITHUB_WORKSPACE}/SHA256SUMS.txt"
+          )
+          cat "${GITHUB_WORKSPACE}/SHA256SUMS.txt"
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: |
+            release-assets/dist/*.whl
+            release-assets/dist/*.tar.gz
+            release-assets/binaries/*
+            SHA256SUMS.txt
+            release-assets/aur/PKGBUILD
+            release-assets/aur/.SRCINFO
+            release-assets/aur/SRCINFO
+          generate_release_notes: true
+
   pypi-publish:
     name: Publish to PyPI
-    needs: build
+    needs: [build, release]
     runs-on: ubuntu-latest
     # Stays off until the PyPI project exists and lists this repository and
     # workflow as a trusted publisher. Set PYPI_ENABLED=true afterwards.
@@ -150,7 +251,7 @@ jobs:
 
   aur-publish:
     name: Update AUR package
-    needs: build
+    needs: [build, release]
     runs-on: ubuntu-latest
     permissions:
       contents: read

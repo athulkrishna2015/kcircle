@@ -1,6 +1,7 @@
 """Fullscreen selection overlay and travelling glow trail."""
 
 import os
+import sys
 
 from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
@@ -129,9 +130,12 @@ class SelectionOverlay(QWidget):
             | Qt.WindowType.CustomizeWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
         )
-        wayland = "wayland" in os.environ.get("QT_QPA_PLATFORM", "").lower()
-        if os.environ.get("KCIRCLE_NO_BYPASS_WM") != "1" and not wayland:
-            flags |= Qt.WindowType.BypassWindowManagerHint
+        if sys.platform == "win32":
+            flags |= Qt.WindowType.Tool
+        elif sys.platform != "darwin":
+            wayland = "wayland" in os.environ.get("QT_QPA_PLATFORM", "").lower()
+            if os.environ.get("KCIRCLE_NO_BYPASS_WM") != "1" and not wayland:
+                flags |= Qt.WindowType.BypassWindowManagerHint
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -202,9 +206,14 @@ class SelectionOverlay(QWidget):
             else "hold Shift = rectangle"
         )
         tap_hint = "  ·  click an object" if self.snap else ""
+        copy_key = (
+            "Cmd" if sys.platform == "darwin"
+            else "Win" if sys.platform == "win32"
+            else "Super"
+        )
         hint = QLabel(
             f"{mode_label}{tap_hint}  ·  {shift_hint}"
-            "  ·  Ctrl = ellipse  ·  Alt = circle  ·  Super = copy text"
+            f"  ·  Ctrl = ellipse  ·  Alt = circle  ·  {copy_key} = copy text"
             "  ·  Esc / right-click to cancel",
             self,
         )

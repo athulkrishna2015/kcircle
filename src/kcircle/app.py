@@ -35,7 +35,11 @@ def _tray_icon() -> QIcon:
         here,
         os.path.dirname(os.path.dirname(here)),
         os.path.join(sys.prefix, "share", "icons", "hicolor", "scalable", "apps"),
+        os.path.dirname(os.path.abspath(sys.executable)),
     ]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.insert(0, meipass)
     for directory in candidates:
         for name in ("kcircle.svg", "kcircle.png"):
             path = os.path.join(directory, name)
@@ -45,16 +49,40 @@ def _tray_icon() -> QIcon:
 
 
 def main():
-    if not os.environ.get("QT_QPA_PLATFORM") and os.environ.get(
-        "WAYLAND_DISPLAY"
+    args = sys.argv[1:]
+    if "--probe-webengine" in args:
+        sys.exit(config._run_webengine_probe_entrypoint())
+    if "--version" in args or "-V" in args:
+        print(f"kcircle {config.__version__}")
+        return 0
+    if "--list-backends" in args:
+        backends = screenshot.detect_capture_backends()
+        print("Available capture backends:", ", ".join(backends) or "(none)")
+        return 0
+    if "--help" in args or "-h" in args:
+        print(
+            f"kcircle {config.__version__} — Circle to Search "
+            "(Linux, macOS, Windows)\n"
+            "Usage: kcircle [--version] [--list-backends] [--help]\n"
+            "Env: KCIRCLE_TRANSLATE=<lang>, "
+            "KCIRCLE_CAPTURE_BACKEND=<backend>,\n"
+            "     KCIRCLE_CAPTURE_CMD='<cmd> {out}', KCIRCLE_LOG=<level|path>"
+        )
+        return 0
+
+    if (
+        sys.platform.startswith("linux")
+        and not os.environ.get("QT_QPA_PLATFORM")
+        and os.environ.get("WAYLAND_DISPLAY")
     ):
         os.environ["QT_QPA_PLATFORM"] = "wayland;xcb"
     config.logg = config.setup_logging()
     _translate_raw = (os.environ.get("KCIRCLE_TRANSLATE") or "").strip().lower()
     translate_to = _translate_raw.replace("_", "-") or None
 
-    _ipc_name = f"kcircle-ipc-{os.getuid()}"
-    _shm_key = f"kcircle-{os.getuid()}-single-instance"
+    uid = ipc._user_id()
+    _ipc_name = f"kcircle-ipc-{uid}"
+    _shm_key = f"kcircle-{uid}-single-instance"
 
     def _try_handoff(key, name):
         probe = QSharedMemory(key)
@@ -273,7 +301,10 @@ def main():
                 )
                 return
             for ov in overlays:
-                if os.environ.get("KCIRCLE_NO_FULLSCREEN") != "1":
+                if (
+                    os.environ.get("KCIRCLE_NO_FULLSCREEN") != "1"
+                    and sys.platform not in ("darwin", "win32")
+                ):
                     ov.show()
                     ov.showFullScreen()
                 else:
@@ -511,8 +542,13 @@ def main():
     def _on_signal(*_args):
         QTimer.singleShot(0, quit_app)
 
-    signal.signal(signal.SIGTERM, _on_signal)
-    signal.signal(signal.SIGINT, _on_signal)
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _on_signal)
+            except (OSError, ValueError):
+                pass
 
     config._start_webengine_probe()
     QTimer.singleShot(60, begin_capture)

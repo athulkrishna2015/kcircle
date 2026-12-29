@@ -160,7 +160,9 @@ def test_capture_hermetic():
     d = tempfile.mkdtemp(prefix="kcircle-cap-")
     saved = (k_config._tmpdir, k_capture.subprocess.run, k_capture.shutil.which)
     k_config._tmpdir = d
-    k_capture.shutil.which = lambda name: "/usr/bin/" + name
+    k_capture.shutil.which = (
+        lambda name: "/usr/bin/spectacle" if name == "spectacle" else None
+    )
     calls = []
 
     def fake_run(cmd, **kw):
@@ -196,7 +198,9 @@ def test_capture_retries():
     d = tempfile.mkdtemp(prefix="kcircle-cap-")
     saved = (k_config._tmpdir, k_capture.subprocess.run, k_capture.shutil.which)
     k_config._tmpdir = d
-    k_capture.shutil.which = lambda name: "/usr/bin/" + name
+    k_capture.shutil.which = (
+        lambda name: "/usr/bin/spectacle" if name == "spectacle" else None
+    )
     attempts = {"n": 0}
 
     def flaky_run(cmd, **kw):
@@ -1363,7 +1367,12 @@ def test_geometry_clamp():
 def test_config_dir():
     print("\n== config dir ==")
     d = k._config_dir()
-    check(os.path.isdir(d) and d.endswith(os.path.join(".config", "kcircle")),
+    expected_tail = (
+        os.path.join(".config", "kcircle")
+        if sys.platform.startswith("linux") and not os.environ.get("XDG_CONFIG_HOME")
+        else "kcircle"
+    )
+    check(os.path.isdir(d) and d.endswith(expected_tail),
           f"config dir resolves and exists ({d})")
 
 
@@ -1573,7 +1582,9 @@ def test_capture_rejects_truncated_png():
     d = tempfile.mkdtemp(prefix="kcircle-capx-")
     saved = (k_config._tmpdir, k_capture.subprocess.run, k_capture.shutil.which)
     k_config._tmpdir = d
-    k_capture.shutil.which = lambda name: "/usr/bin/" + name
+    k_capture.shutil.which = (
+        lambda name: "/usr/bin/spectacle" if name == "spectacle" else None
+    )
     attempts = {"n": 0}
 
     def fake_run(cmd, **kw):
@@ -2180,6 +2191,9 @@ def test_scope_non_select_skips_overlay():
 
 def test_ipc_relay_sync_bind_and_stop():
     print("\n== IPC relay socket binds synchronously and cleans up ==")
+    if not k_ipc._HAVE_UNIX_RELAY:
+        check(True, "Unix relay disabled on this platform - skipped")
+        return
     d = tempfile.mkdtemp(prefix="kcircle-ipc-")
     saved_sock = k_ipc._RELAY_SOCKET
     path = os.path.join(d, "kcircle-test.sock")
@@ -2194,6 +2208,181 @@ def test_ipc_relay_sync_bind_and_stop():
     finally:
         k_ipc._RELAY_SOCKET = saved_sock
         shutil.rmtree(d, ignore_errors=True)
+
+
+def test_universal_capture_backends():
+    print("\n== universal capture backend detection (Linux DEs, macOS, Windows) ==")
+    all_bins = lambda name: f"/usr/bin/{name}"  # noqa: E731
+
+    kde = k.detect_capture_backends(
+        platform="linux",
+        env={"XDG_CURRENT_DESKTOP": "KDE", "WAYLAND_DISPLAY": "wayland-0"},
+        which=all_bins,
+    )
+    check(kde[0] == "spectacle", "KDE Plasma selects spectacle first")
+
+    gnome = k.detect_capture_backends(
+        platform="linux",
+        env={"XDG_CURRENT_DESKTOP": "GNOME", "WAYLAND_DISPLAY": "wayland-0"},
+        which=all_bins,
+    )
+    check(gnome[:3] == ["gnome-screenshot", "gnome-dbus", "portal"],
+          "GNOME Wayland selects gnome-screenshot, gnome-dbus, portal first")
+
+    hypr = k.detect_capture_backends(
+        platform="linux",
+        env={"XDG_CURRENT_DESKTOP": "Hyprland", "WAYLAND_DISPLAY": "wayland-1"},
+        which=all_bins,
+    )
+    check(hypr[0] == "grim", "Hyprland selects grim first")
+
+    xfce = k.detect_capture_backends(
+        platform="linux",
+        env={"XDG_CURRENT_DESKTOP": "XFCE", "DISPLAY": ":0"},
+        which=all_bins,
+    )
+    check(xfce[0] == "xfce4-screenshooter" and "pillow" in xfce,
+          "XFCE X11 selects xfce4-screenshooter first with Pillow fallback")
+
+    flameshot_only = k.detect_capture_backends(
+        platform="linux",
+        env={"XDG_CURRENT_DESKTOP": "GNOME", "WAYLAND_DISPLAY": "wayland-0"},
+        which=lambda name: "/usr/bin/flameshot" if name == "flameshot" else None,
+    )
+    check(flameshot_only == ["flameshot"],
+          "flameshot is auto-detected on any Linux DE when installed")
+
+    mac = k.detect_capture_backends(
+        platform="darwin", env={}, which=all_bins
+    )
+    check(mac == ["screencapture", "pillow"],
+          "macOS selects screencapture then Pillow")
+
+    win = k.detect_capture_backends(
+        platform="win32", env={}, which=lambda _n: None
+    )
+    check(win == ["pillow"], "Windows selects Pillow ImageGrab")
+
+    forced = k.detect_capture_backends(
+        platform="linux",
+        env={"KCIRCLE_CAPTURE_BACKEND": "maim"},
+        which=all_bins,
+    )
+    check(forced == ["maim"], "KCIRCLE_CAPTURE_BACKEND overrides auto-detection")
+
+
+def test_capture_fallback_and_custom_cmd():
+    print("\n== capture fallback across backends & custom KCIRCLE_CAPTURE_CMD ==")
+    d = tempfile.mkdtemp(prefix="kcircle-multi-")
+    saved = (
+        k_config._tmpdir,
+        k_capture.subprocess.run,
+        k_capture.shutil.which,
+        os.environ.get("XDG_CURRENT_DESKTOP"),
+        os.environ.get("WAYLAND_DISPLAY"),
+        os.environ.get("KCIRCLE_CAPTURE_CMD"),
+    )
+    k_config._tmpdir = d
+    os.environ["XDG_CURRENT_DESKTOP"] = "GNOME"
+    os.environ["WAYLAND_DISPLAY"] = "wayland-0"
+    os.environ.pop("KCIRCLE_CAPTURE_CMD", None)
+    k_capture.shutil.which = lambda name: (
+        f"/usr/bin/{name}" if name in ("gnome-screenshot", "flameshot") else None
+    )
+    seen = []
+
+    def fallback_run(cmd, **kw):
+        seen.append(os.path.basename(cmd[0]))
+
+        class R:
+            returncode = 0
+            stderr = b""
+            stdout = b""
+
+        if os.path.basename(cmd[0]) == "gnome-screenshot":
+            R.returncode = 1
+            R.stderr = b"gnome-screenshot unavailable"
+            return R()
+        # flameshot full -r outputs PNG bytes to stdout
+        import io
+        buf = io.BytesIO()
+        Image.new("RGB", (12, 12), (40, 80, 120)).save(buf, "PNG")
+        R.stdout = buf.getvalue()
+        return R()
+
+    k_capture.subprocess.run = fallback_run
+    try:
+        out = k.capture("select")
+        check(
+            os.path.exists(out)
+            and "gnome-screenshot" in seen
+            and "flameshot" in seen,
+              "failing primary backend automatically falls back to flameshot")
+
+        # Now test custom user-configured command template
+        custom_calls = []
+
+        def custom_run(cmd, **kw):
+            custom_calls.append(list(cmd))
+            out_arg = cmd[cmd.index("--out") + 1]
+            Image.new("RGB", (10, 10), (1, 2, 3)).save(out_arg, "PNG")
+
+            class R:
+                returncode = 0
+                stderr = b""
+                stdout = b""
+            return R()
+
+        k_capture.subprocess.run = custom_run
+        os.environ["KCIRCLE_CAPTURE_CMD"] = "my-shot --mode {scope} --out {out}"
+        out2 = k.capture("window")
+        check(
+            os.path.exists(out2)
+            and custom_calls
+            and custom_calls[0][0] == "my-shot"
+            and "--mode" in custom_calls[0]
+            and "window" in custom_calls[0],
+            "KCIRCLE_CAPTURE_CMD substitutes {scope} and {out} safely",
+        )
+    finally:
+        k_config._tmpdir, k_capture.subprocess.run, k_capture.shutil.which = saved[:3]
+        for key, val in (
+            ("XDG_CURRENT_DESKTOP", saved[3]),
+            ("WAYLAND_DISPLAY", saved[4]),
+            ("KCIRCLE_CAPTURE_CMD", saved[5]),
+        ):
+            if val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = val
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_cross_platform_config_and_cli():
+    print("\n== cross-platform config, UA, user ID, and CLI flags ==")
+    check(bool(k_ipc._user_id()), "_user_id() returns a non-empty token")
+    check("Macintosh" in k_config._default_desktop_ua("darwin"),
+          "macOS desktop UA uses macOS token")
+    check("Windows" in k_config._default_desktop_ua("win32"),
+          "Windows desktop UA uses Windows token")
+    check("Linux" in k_config._default_desktop_ua("linux"),
+          "Linux desktop UA uses Linux token")
+
+    env = dict(os.environ)
+    pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = _SRC + (os.pathsep + pp if pp else "")
+    r_ver = subprocess.run(
+        [sys.executable, "-m", "kcircle", "--version"],
+        capture_output=True, text=True, timeout=15, env=env,
+    )
+    check(r_ver.returncode == 0 and k.__version__ in r_ver.stdout,
+          "python -m kcircle --version prints package version")
+    r_list = subprocess.run(
+        [sys.executable, "-m", "kcircle", "--list-backends"],
+        capture_output=True, text=True, timeout=15, env=env,
+    )
+    check(r_list.returncode == 0 and "Available capture backends:" in r_list.stdout,
+          "python -m kcircle --list-backends prints detected backends")
 
 def main():
     # argv[0] is not optional: Chromium aborts with "Argument list is empty"
@@ -2273,6 +2462,9 @@ def main():
     test_modifier_key_release_updates_glow()
     test_scope_non_select_skips_overlay()
     test_ipc_relay_sync_bind_and_stop()
+    test_universal_capture_backends()
+    test_capture_fallback_and_custom_cmd()
+    test_cross_platform_config_and_cli()
     print(f"\n{checks - len(fails)}/{checks} checks passed")
     if fails:
         print("FAILURES:")

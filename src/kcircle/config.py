@@ -1,6 +1,7 @@
 """Configuration, settings persistence, logging, and WebEngine health probe."""
 
 import atexit
+import importlib.metadata
 import itertools
 import json
 import logging
@@ -11,6 +12,11 @@ import sys
 import tempfile
 import threading
 from logging.handlers import RotatingFileHandler
+
+try:
+    __version__ = importlib.metadata.version("kcircle")
+except importlib.metadata.PackageNotFoundError:
+    __version__ = "0.3.4"
 
 try:
     from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
@@ -59,10 +65,22 @@ MOBILE_UA = (
     "(KHTML, like Gecko) Chrome/157.0.0.0 Mobile Safari/537.36"
 )
 
-DESKTOP_UA = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"
-)
+
+def _default_desktop_ua(platform: str | None = None) -> str:
+    plat = platform or sys.platform
+    if plat == "darwin":
+        os_token = "Macintosh; Intel Mac OS X 10_15_7"
+    elif plat == "win32":
+        os_token = "Windows NT 10.0; Win64; x64"
+    else:
+        os_token = "X11; Linux x86_64"
+    return (
+        f"Mozilla/5.0 ({os_token}) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"
+    )
+
+
+DESKTOP_UA = _default_desktop_ua()
 
 UA_PRESETS = {"mobile": MOBILE_UA, "desktop": DESKTOP_UA}
 
@@ -76,13 +94,29 @@ logg = None
 
 # ----------------------------------------------------------------- filesystem
 
-def _config_dir() -> str:
-    """$XDG_CONFIG_HOME/kcircle (default ~/.config/kcircle), created on
-    demand with owner-only permissions. Single source of truth so the probe
-    cache, settings, geometry and log never drift apart."""
-    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+def _config_dir(platform: str | None = None) -> str:
+    """Platform-native config directory for kcircle, created on demand.
+
+    Respects XDG_CONFIG_HOME on every OS when explicitly set; otherwise uses:
+      - Windows: %APPDATA%\\kcircle
+      - macOS:   ~/Library/Application Support/kcircle
+      - Linux:   ~/.config/kcircle
+    """
+    plat = platform or sys.platform
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        base = xdg
+    elif plat == "win32":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    elif plat == "darwin":
+        base = os.path.expanduser("~/Library/Application Support")
+    else:
+        base = os.path.expanduser("~/.config")
     d = os.path.join(base, "kcircle")
-    os.makedirs(d, mode=0o700, exist_ok=True)
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+    except OSError:
+        os.makedirs(d, exist_ok=True)
     return d
 
 
@@ -124,7 +158,7 @@ def _write_json_atomic(path: str, data) -> None:
     directory = os.path.dirname(path) or "."
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-", suffix=".json")
     try:
-        with os.fdopen(fd, "w") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2)
             fh.flush()
             os.fsync(fh.fileno())
@@ -150,7 +184,7 @@ def load_settings() -> dict:
     (bool("false") is True — a string "false" must not enable a feature).
     """
     try:
-        with open(_settings_path()) as fh:
+        with open(_settings_path(), encoding="utf-8") as fh:
             data = json.load(fh)
     except Exception:  # noqa: BLE001
         return {}
@@ -232,7 +266,7 @@ def _log_level_and_path(level="info"):
     lvl = as_level(raw)
     if lvl is not None:
         return lvl, _log_path()
-    if os.sep in raw or raw.endswith(".log"):
+    if os.sep in raw or (os.altsep and os.altsep in raw) or raw.endswith(".log"):
         lvl = as_level(level)
         return (lvl if lvl is not None else logging.INFO), os.path.expanduser(raw)
     return logging.INFO, _log_path()
@@ -271,7 +305,9 @@ def setup_logging(level="info"):
         # Rotation alone bounds the file. (A manual truncate here used to
         # wipe the resident instance's log whenever a second, handing-off
         # process ran setup_logging before its single-instance check.)
-        fh = RotatingFileHandler(path, maxBytes=512 * 1024, backupCount=1)
+        fh = RotatingFileHandler(
+            path, maxBytes=512 * 1024, backupCount=1, encoding="utf-8"
+        )
         fh.setFormatter(fmt)
         root.addHandler(fh)
         try:
@@ -311,7 +347,7 @@ def _probe_cache_path() -> str:
 def _cached_webengine_ok():
     """Previous verdict, or None if unknown or stale."""
     try:
-        with open(_probe_cache_path()) as fh:
+        with open(_probe_cache_path(), encoding="utf-8") as fh:
             data = json.load(fh)
         if data.get("sig") == _webengine_signature():
             return bool(data.get("ok"))
@@ -328,6 +364,26 @@ def _cache_webengine(ok: bool) -> None:
         )
     except Exception:  # noqa: BLE001
         pass
+
+
+def _run_webengine_probe_entrypoint() -> int:
+    """In-process WebEngine probe invoked via ``kcircle --probe-webengine``.
+
+    Used by frozen PyInstaller binaries where ``sys.executable`` is the
+    bundled executable rather than a Python interpreter that accepts ``-c``.
+    """
+    if not HAVE_WEBENGINE or QWebEngineView is None:
+        return 1
+    from PyQt6.QtCore import QTimer
+    from PyQt6.QtWidgets import QApplication
+
+    app = QApplication(sys.argv[:1] or ["kcircle-probe"])
+    view = QWebEngineView()
+    view.resize(400, 300)
+    view.page().profile().setHttpUserAgent("probe")
+    view.setHtml("<html><body>probe</body></html>")
+    QTimer.singleShot(900, app.quit)
+    return int(app.exec())
 
 
 def webengine_is_healthy(force: bool = False) -> bool:
@@ -353,21 +409,26 @@ def webengine_is_healthy(force: bool = False) -> bool:
                 logg.debug("webengine probe: cached verdict %s", cached)
             return cached
 
-    probe = (
-        "import sys;"
-        "from PyQt6.QtWidgets import QApplication;"
-        "from PyQt6.QtCore import QTimer;"
-        "from PyQt6.QtWebEngineWidgets import QWebEngineView;"
-        "app=QApplication(sys.argv[:1]);v=QWebEngineView();v.resize(400,300);"
-        "v.page().profile().setHttpUserAgent('probe');"
-        "v.setHtml('<html><body>probe</body></html>');"
-        "QTimer.singleShot(900, app.quit);app.exec()"
-    )
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable, "--probe-webengine"]
+    else:
+        probe = (
+            "import sys;"
+            "from PyQt6.QtWidgets import QApplication;"
+            "from PyQt6.QtCore import QTimer;"
+            "from PyQt6.QtWebEngineWidgets import QWebEngineView;"
+            "app=QApplication(sys.argv[:1]);v=QWebEngineView();v.resize(400,300);"
+            "v.page().profile().setHttpUserAgent('probe');"
+            "v.setHtml('<html><body>probe</body></html>');"
+            "QTimer.singleShot(900, app.quit);app.exec()"
+        )
+        cmd = [sys.executable, "-c", probe]
+
     ok = False
     inconclusive = False
     try:
         r = subprocess.run(
-            [sys.executable, "-c", probe],
+            cmd,
             capture_output=True,
             timeout=20,
             check=False,

@@ -16,6 +16,7 @@ from .config import (
     POINTER_REVEAL_MS,
     UA_PRESETS,
     QWebEngineSettings,
+    __version__,
     _config_dir,
     _log_level_and_path,
     _settings_path,
@@ -45,6 +46,7 @@ from .screenshot import (
     _mixed_scale_reason,
     _virtual_desktop,
     capture,
+    detect_capture_backends,
 )
 
 __all__ = [
@@ -81,7 +83,9 @@ __all__ = [
     "_upload_page",
     "_virtual_desktop",
     "_webengine_verdict",
+    "__version__",
     "capture",
+    "detect_capture_backends",
     "clamp_panel_size",
     "crop_region",
     "decode_barcodes",

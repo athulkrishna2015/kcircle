@@ -1,22 +1,41 @@
-"""Fast stdlib Unix-domain relay socket for relaunch handoff."""
+"""Cross-platform user identity and POSIX Unix-domain relaunch relay."""
 
 import atexit
+import getpass
 import os
 import queue
+import re
 import socket
+import sys
 import threading
 
 from . import config
 
 _RELAUNCH_REQUESTS = queue.SimpleQueue()
 
+
+def _user_id() -> str:
+    """Stable per-user token safe for IPC names on Linux, macOS, and Windows."""
+    if hasattr(os, "getuid"):
+        return str(os.getuid())
+    raw = getpass.getuser() or "user"
+    return re.sub(r"[^A-Za-z0-9._-]", "_", raw)
+
+
+_HAVE_UNIX_RELAY = (
+    sys.platform != "win32"
+    and hasattr(socket, "AF_UNIX")
+    and hasattr(os, "getuid")
+)
+
 # No /tmp fallback: with XDG_RUNTIME_DIR unset the predictable path in a
 # world-writable sticky directory could be pre-planted by another user, and
 # the launcher would happily hand its "new search" to their listener. The
-# QLocalServer IPC path still works without the relay, so disable it instead.
+# QLocalServer IPC path still works without the relay (and handles Windows
+# and macOS natively), so disable the Unix relay when unavailable.
 _RELAY_SOCKET = (
-    os.path.join(os.environ["XDG_RUNTIME_DIR"], f"kcircle-{os.getuid()}.sock")
-    if os.environ.get("XDG_RUNTIME_DIR")
+    os.path.join(os.environ["XDG_RUNTIME_DIR"], f"kcircle-{_user_id()}.sock")
+    if _HAVE_UNIX_RELAY and os.environ.get("XDG_RUNTIME_DIR")
     else None
 )
 
@@ -32,6 +51,8 @@ _RELAY_SERVER = None
 
 def _relay_ping(path) -> bool:
     """True when something is accepting connections on the relay socket."""
+    if not _HAVE_UNIX_RELAY:
+        return False
     probe = None
     try:
         probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -56,9 +77,9 @@ def _start_relay_socket() -> None:
     before this function returns.
     """
     global _RELAY_OWNED, _RELAY_IDENTITY, _RELAY_SERVER
-    if _RELAY_SOCKET is None:
+    if not _HAVE_UNIX_RELAY or _RELAY_SOCKET is None:
         if config.logg:
-            config.logg.debug("relay disabled: XDG_RUNTIME_DIR is not set")
+            config.logg.debug("relay disabled on this platform/session")
         return
     if _relay_ping(_RELAY_SOCKET):
         if config.logg:
