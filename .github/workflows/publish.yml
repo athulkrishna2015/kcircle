@@ -51,7 +51,7 @@ jobs:
         run: |
           set -euo pipefail
           uv sync --frozen
-          uvx ruff check kcircle.py tests/
+          uvx ruff check src/ kcircle.py tests/
           QT_QPA_PLATFORM=offscreen uv run python tests/test_matrix.py
 
       - name: Build sdist and wheel

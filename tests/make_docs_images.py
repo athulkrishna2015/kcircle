@@ -4,7 +4,6 @@
 Real captures leak whatever happens to be on screen; these are deterministic
 and show each mode doing its job.
 """
-import importlib.util
 import math
 import os
 import sys
@@ -14,10 +13,15 @@ from PyQt6.QtCore import QEvent, QPointF, Qt
 from PyQt6.QtGui import QColor, QMouseEvent, QPixmap
 from PyQt6.QtWidgets import QApplication
 
-spec = importlib.util.spec_from_file_location("k", "kcircle.py")
-k = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(k)
-k.logg = k.setup_logging("error")
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_SRC = os.path.join(_ROOT, "src")
+if os.path.isdir(_SRC) and _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+
+import kcircle as k  # noqa: E402
+from kcircle import config  # noqa: E402
+
+config.logg = k.setup_logging("error")
 
 OUT = os.environ.get("KCIRCLE_DOCS_DIR", "/tmp/kcircle-docs")
 os.makedirs(OUT, exist_ok=True)
@@ -35,7 +39,7 @@ def scene():
                         fill=(196, 74, 86))          # the subject
     d.ellipse([470, 250, 930, 560], fill=(72, 196, 150))
     d.rectangle([360, 190, 1040, 660], outline=(255, 255, 255, 40), width=3)
-    p = "/tmp/opencode/_doc_scene.png"
+    p = os.path.join(OUT, "_doc_scene.png")
     im.save(p)
     return p
 
@@ -69,7 +73,7 @@ def render(mode, pts, mods, src, name, glow=False):
     ov.show()
     ov.mousePressEvent(ev(PRESS, pts[0], mods))
     for p in pts[1:]:
-        ov.mouseMoveEvent(ev(MOVE, p))
+        ov.mouseMoveEvent(ev(MOVE, p, mods))
     if glow:
         ov.glow.t = 0.72
         ov._glow_timer.stop()
@@ -99,8 +103,8 @@ def render_crops(src):
         ov.picked.connect(lambda s, g=got: g.__setitem__("s", s))
         ov.mousePressEvent(ev(PRESS, pts[0], mods))
         for p in pts[1:]:
-            ov.mouseMoveEvent(ev(MOVE, p))
-        ov.mouseReleaseEvent(ev(RELEASE, pts[-1]))
+            ov.mouseMoveEvent(ev(MOVE, p, mods))
+        ov.mouseReleaseEvent(ev(RELEASE, pts[-1], mods))
         sel = got.get("s")
         if not sel:
             continue

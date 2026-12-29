@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [project.scripts]
-kcircle = "kcircle:main"
+kcircle = "kcircle.app:main"
 
 # Optional extras. None of these are needed for circling, tapping or text
 # search - they only add a decoder on top of what already works.
@@ -30,7 +30,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-include = ["kcircle.py", "kcircle.desktop", "kcircle.svg"]
+packages = ["src/kcircle"]
 
 # Hatchling's shared-data mapping installs into the environment's data dir,
 # normally $prefix/share. Without this the wheel carries a desktop entry and
@@ -38,6 +38,19 @@ include = ["kcircle.py", "kcircle.desktop", "kcircle.svg"]
 [tool.hatch.build.targets.wheel.shared-data]
 "kcircle.desktop" = "share/applications/kcircle.desktop"
 "kcircle.svg" = "share/icons/hicolor/scalable/apps/kcircle.svg"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/kcircle/**",
+    "tests/**",
+    "kcircle",
+    "kcircle.py",
+    "kcircle.desktop",
+    "kcircle.svg",
+    "LICENSE",
+    "README.md",
+    "pyproject.toml",
+]
 
 [tool.ruff]
 target-version = "py311"

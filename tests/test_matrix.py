@@ -10,22 +10,39 @@ that have broken in the past:
   4. mid-drag Shift/Alt overrides actually change the selection
   5. the capture command is robust (unique paths, clean Qt environment)
 """
-import importlib.util
+import inspect
 import logging
 import math
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 
 from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, Qt, QUrl
-from PyQt6.QtGui import QMouseEvent
+from PyQt6.QtGui import QKeyEvent, QMouseEvent
 from PyQt6.QtWidgets import QApplication
 
-spec = importlib.util.spec_from_file_location("k", "kcircle.py")
-k = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(k)
-k.logg = k.setup_logging("error")
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_SRC = os.path.join(_ROOT, "src")
+if os.path.isdir(_SRC) and _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+
+import kcircle as k  # noqa: E402
+from kcircle import app as k_app  # noqa: E402
+from kcircle import config as k_config  # noqa: E402
+from kcircle import ipc as k_ipc  # noqa: E402
+from kcircle import lens as k_lens  # noqa: E402
+from kcircle import overlay as k_overlay  # noqa: E402
+from kcircle import panel as k_panel  # noqa: E402
+from kcircle import screenshot as k_capture  # noqa: E402
+
+k_config.logg = k.setup_logging("error")
+k.logg = k_config.logg
+
+
+def _mod_src(*mods):
+    return "\n".join(open(inspect.getfile(m), encoding="utf-8").read() for m in mods)
 
 from PIL import Image, ImageDraw  # noqa: E402
 
@@ -141,9 +158,9 @@ def test_scopes():
 def test_capture_hermetic():
     print("\n== capture command (hermetic) ==")
     d = tempfile.mkdtemp(prefix="kcircle-cap-")
-    saved = (k._tmpdir, k.subprocess.run, k.shutil.which)
-    k._tmpdir = d
-    k.shutil.which = lambda name: "/usr/bin/" + name
+    saved = (k_config._tmpdir, k_capture.subprocess.run, k_capture.shutil.which)
+    k_config._tmpdir = d
+    k_capture.shutil.which = lambda name: "/usr/bin/" + name
     calls = []
 
     def fake_run(cmd, **kw):
@@ -158,7 +175,7 @@ def test_capture_hermetic():
         return R()
 
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    k.subprocess.run = fake_run
+    k_capture.subprocess.run = fake_run
     try:
         p1 = k.capture("select")
         p2 = k.capture("screen")
@@ -169,7 +186,7 @@ def test_capture_hermetic():
         check("-b" in calls[0][0] and "-n" in calls[0][0],
               "spectacle runs in background without notifications")
     finally:
-        k._tmpdir, k.subprocess.run, k.shutil.which = saved
+        k_config._tmpdir, k_capture.subprocess.run, k_capture.shutil.which = saved
         os.environ.pop("QT_QPA_PLATFORM", None)
         shutil.rmtree(d, ignore_errors=True)
 
@@ -177,9 +194,9 @@ def test_capture_hermetic():
 def test_capture_retries():
     print("\n== capture retry ==")
     d = tempfile.mkdtemp(prefix="kcircle-cap-")
-    saved = (k._tmpdir, k.subprocess.run, k.shutil.which)
-    k._tmpdir = d
-    k.shutil.which = lambda name: "/usr/bin/" + name
+    saved = (k_config._tmpdir, k_capture.subprocess.run, k_capture.shutil.which)
+    k_config._tmpdir = d
+    k_capture.shutil.which = lambda name: "/usr/bin/" + name
     attempts = {"n": 0}
 
     def flaky_run(cmd, **kw):
@@ -195,13 +212,13 @@ def test_capture_retries():
         Image.new("RGB", (8, 8), (10, 20, 30)).save(out, "PNG")
         return R()
 
-    k.subprocess.run = flaky_run
+    k_capture.subprocess.run = flaky_run
     try:
         p = k.capture("window")
         check(attempts["n"] == 2 and os.path.exists(p),
               "a missing first attempt is retried before failing")
     finally:
-        k._tmpdir, k.subprocess.run, k.shutil.which = saved
+        k_config._tmpdir, k_capture.subprocess.run, k_capture.shutil.which = saved
         shutil.rmtree(d, ignore_errors=True)
 
 
@@ -581,8 +598,8 @@ def test_overlay_covers_the_screen():
 def test_autocopy_setting():
     print("\n== auto-copy to clipboard ==")
     d = tempfile.mkdtemp(prefix="kcircle-ac-")
-    saved = k._settings_path
-    k._settings_path = lambda: os.path.join(d, "settings.json")
+    saved = k_config._settings_path
+    k_config._settings_path = lambda: os.path.join(d, "settings.json")
     try:
         # default must be opt-in: silently replacing the clipboard can lose work
         t = new_stub(None)
@@ -624,7 +641,7 @@ def test_autocopy_setting():
         check(QApplication.clipboard().text() == "found me",
               "a real result is copied automatically")
     finally:
-        k._settings_path = saved
+        k_config._settings_path = saved
         shutil.rmtree(d, ignore_errors=True)
 
 
@@ -728,7 +745,7 @@ def test_minimize_keeps_the_panel():
 
 def test_launching_always_captures():
     print("\n== every launch starts a search in the resident session ==")
-    src = open("kcircle.py").read()
+    src = _mod_src(k_ipc, k_app)
     for gone in ("_restore_running_instance", "SIGUSR1", "_claim_instance",
                  "_running_instance"):
         check(gone not in src, f"the {gone} no-op path is gone")
@@ -762,16 +779,16 @@ def test_launcher_fast_relay():
 
 def test_capture_is_backgrounded():
     print("\n== scan surface appears before capture completes ==")
-    src = open("kcircle.py").read()
+    src = _mod_src(k_capture, k_app)
     begin = src.index("def begin_capture():")
-    capture = src.index("capture_worker = CaptureWorker", begin)
-    ready = src.index("ov.set_shot(shot_path", begin)
+    capture = src.index("capture_worker = screenshot.CaptureWorker", begin)
+    ready = src.index("ov.set_shot(", begin)
     show = src.index("ov.show()", ready)
     check(ready < show and src.index("ov.hide()", begin) < capture,
           "the scan overlay stays hidden until the screenshot is ready")
     check("class CaptureWorker" in src,
           "screen capture runs on a worker thread")
-    check("ov.set_shot(shot_path" in src,
+    check("ov.set_shot(" in src,
           "the captured frame is installed after the overlay appears")
 
 
@@ -936,6 +953,7 @@ def test_super_copies_without_opening_the_panel():
     # is the one left. It is orthogonal: it changes what happens on release,
     # not how the stroke is drawn, so it composes with all three shapes.
     ov = k.SelectionOverlay("/tmp/opencode/kcircle-overlay.png")
+    ov.mode = k.DEFAULT_MODE
     M = Qt.KeyboardModifier
     cases = (
         ("nothing", M.NoModifier, "lasso", False),
@@ -963,7 +981,7 @@ def test_copy_only_never_opens_a_panel():
     print("\n== copy-only never builds a panel ==")
     # The whole point is not opening the UI, so the handler that does the copy
     # must not construct ResultsPanel at all.
-    main_src = _code_only(open("kcircle.py").read())
+    main_src = _code_only(_mod_src(k_app))
     start = main_src.index("def on_copy_only")
     end = main_src.index("def on_copied")
     handler = main_src[start:end]
@@ -985,7 +1003,7 @@ def test_tray_click_restores_session():
     print("\n== the tray restores the resident session ==")
     # Read raw source: _code_only joins tokens with spaces, which would break
     # every dotted name this test looks for.
-    raw = open("kcircle.py").read()
+    raw = _mod_src(k_app)
     tray = raw[raw.index("tray = QSystemTrayIcon"):raw.index("def begin_capture")]
     handler = raw[raw.index("def on_tray_activated"):
                   raw.index("tray.activated.connect")]
@@ -1069,7 +1087,7 @@ def test_hover_glows_detected_object():
 
 def test_escape_cancels_without_quitting():
     print("\n== Escape cancels a search without quitting ==")
-    raw = open("kcircle.py").read()
+    raw = _mod_src(k_app)
     start = raw.index("def on_cancel():")
     end = raw.index("ov.picked.connect", start)
     handler = raw[start:end]
@@ -1099,7 +1117,7 @@ def test_overlay_is_truly_fullscreen():
           "fullscreen does not undo the virtual-desktop size lock")
     ov.close()
 
-    raw = open("kcircle.py").read()
+    raw = _mod_src(k_overlay, k_app)
     check("showFullScreen()" in raw,
           "the capture path shows the overlay fullscreen")
     # NormCap is installed on this machine and its overlay really does cover
@@ -1309,8 +1327,8 @@ def test_url_bar():
 def test_settings_roundtrip():
     print("\n== settings persistence ==")
     d = tempfile.mkdtemp()
-    saved = k._settings_path
-    k._settings_path = lambda: os.path.join(d, "settings.json")
+    saved = k_config._settings_path
+    k_config._settings_path = lambda: os.path.join(d, "settings.json")
     try:
         for scope in k.CAPTURE_SCOPES:
             k.save_settings({"scope": scope})
@@ -1329,7 +1347,7 @@ def test_settings_roundtrip():
         check(t2._mode in ["corner", "lasso", "ellipse", "rect"],
               f"unknown mode recovered -> {t2._mode}")
     finally:
-        k._settings_path = saved
+        k_config._settings_path = saved
 
 
 def test_geometry_clamp():
@@ -1456,8 +1474,8 @@ def test_crop_mask_edges():
     d = tempfile.mkdtemp(prefix="kcircle-crop-")
     shot = os.path.join(d, "shot.png")
     Image.new("RGB", (400, 300), (200, 100, 50)).save(shot)
-    saved = k._tmpdir
-    k._tmpdir = d
+    saved = k_config._tmpdir
+    k_config._tmpdir = d
     try:
         # Collinear polygon (zero enclosed area): must fall back to the
         # opaque rectangle, not upload an alpha-blank image.
@@ -1481,20 +1499,20 @@ def test_crop_mask_edges():
             raised = True
         check(raised, "a non-finite region is rejected")
     finally:
-        k._tmpdir = saved
+        k_config._tmpdir = saved
         shutil.rmtree(d, ignore_errors=True)
 
 
 def test_corrupt_config():
     print("\n== corrupt config handling ==")
     d = tempfile.mkdtemp(prefix="kcircle-cfg-")
-    saved = k._settings_path
-    k._settings_path = lambda: os.path.join(d, "settings.json")
+    saved = k_config._settings_path
+    k_config._settings_path = lambda: os.path.join(d, "settings.json")
     try:
-        with open(k._settings_path(), "w") as fh:
+        with open(k_config._settings_path(), "w") as fh:
             fh.write("[]")
         check(k.load_settings() == {}, "non-dict settings JSON becomes {}")
-        with open(k._settings_path(), "w") as fh:
+        with open(k_config._settings_path(), "w") as fh:
             fh.write('{"ua": [], "snap": "false", "autocopy": true}')
         data = k.load_settings()
         check(data.get("ua") == "desktop",
@@ -1502,11 +1520,11 @@ def test_corrupt_config():
         check(data.get("snap") is False,
               'the string "false" does not enable snap')
         check(data.get("autocopy") is True, "a literal true stays true")
-        with open(k._settings_path(), "w") as fh:
+        with open(k_config._settings_path(), "w") as fh:
             fh.write("not json at all")
         check(k.load_settings() == {}, "garbage settings become {}")
     finally:
-        k._settings_path = saved
+        k_config._settings_path = saved
         shutil.rmtree(d, ignore_errors=True)
     check(k.clamp_panel_size("abc", None) == (k.PANEL_W, k.PANEL_H),
           "garbage panel size falls back to the default")
@@ -1553,9 +1571,9 @@ def test_log_env_resolution():
 def test_capture_rejects_truncated_png():
     print("\n== capture rejects a truncated PNG ==")
     d = tempfile.mkdtemp(prefix="kcircle-capx-")
-    saved = (k._tmpdir, k.subprocess.run, k.shutil.which)
-    k._tmpdir = d
-    k.shutil.which = lambda name: "/usr/bin/" + name
+    saved = (k_config._tmpdir, k_capture.subprocess.run, k_capture.shutil.which)
+    k_config._tmpdir = d
+    k_capture.shutil.which = lambda name: "/usr/bin/" + name
     attempts = {"n": 0}
 
     def fake_run(cmd, **kw):
@@ -1570,7 +1588,7 @@ def test_capture_rejects_truncated_png():
             stdout = b""
         return R()
 
-    k.subprocess.run = fake_run
+    k_capture.subprocess.run = fake_run
     raised = False
     try:
         try:
@@ -1578,7 +1596,7 @@ def test_capture_rejects_truncated_png():
         except RuntimeError:
             raised = True
     finally:
-        k._tmpdir, k.subprocess.run, k.shutil.which = saved
+        k_config._tmpdir, k_capture.subprocess.run, k_capture.shutil.which = saved
         shutil.rmtree(d, ignore_errors=True)
     check(raised and attempts["n"] == 2,
           "a header-only PNG is rejected, retried once, then fails")
@@ -1601,11 +1619,11 @@ def test_lens_worker_partial_survives_failure():
     d = tempfile.mkdtemp(prefix="kcircle-lens-")
     crop = os.path.join(d, "crop.png")
     Image.new("RGB", (32, 32), (1, 2, 3)).save(crop)
-    saved = (chrome_lens_py.LensAPI, k.crop_region, k.decode_barcodes)
+    saved = (chrome_lens_py.LensAPI, k_lens.crop_region, k_lens.decode_barcodes)
     chrome_lens_py.LensAPI = FakeAPI
-    k.crop_region = lambda *a, **kw: crop
-    k.decode_barcodes = lambda p: [("BarcodeFormat.QRCode",
-                                     "https://example.com")]
+    k_lens.crop_region = lambda *a, **kw: crop
+    k_lens.decode_barcodes = lambda p: [("BarcodeFormat.QRCode",
+                                          "https://example.com")]
     partials, failed = [], []
     try:
         w = k.LensWorker("shot.png", (0, 0, 1, 1), None)
@@ -1613,7 +1631,7 @@ def test_lens_worker_partial_survives_failure():
         w.failed.connect(failed.append)
         w.run()
     finally:
-        chrome_lens_py.LensAPI, k.crop_region, k.decode_barcodes = saved
+        chrome_lens_py.LensAPI, k_lens.crop_region, k_lens.decode_barcodes = saved
         shutil.rmtree(d, ignore_errors=True)
     check(len(partials) == 2 and "_error" not in partials[0]
           and partials[0]["_barcodes"]
@@ -1679,7 +1697,7 @@ def test_mixed_scale_guard():
     ])
     check(bool(reason) and "rectangle" in reason,
           "an L-shaped (gap) layout is rejected with a rectangle reason")
-    src = open("kcircle.py").read()
+    src = _mod_src(k_app)
     cap_start = src.index("def on_captured")
     captured = src[cap_start:src.index("def show_panel", cap_start)]
     check("_mixed_scale_reason(screens)" in captured
@@ -1804,25 +1822,25 @@ def test_slice_overlay_emission():
 
 def test_webengine_probe_background():
     print("\n== WebEngine probe runs off the GUI thread ==")
-    saved = (k._WEBENGINE_VERDICT, k._WEBENGINE_STARTED,
-             k.webengine_is_healthy)
-    k._WEBENGINE_VERDICT = None
-    k._WEBENGINE_STARTED = False
-    k._WEBENGINE_DONE.clear()
-    k.webengine_is_healthy = lambda force=False: True
+    saved = (k_config._WEBENGINE_VERDICT, k_config._WEBENGINE_STARTED,
+             k_config.webengine_is_healthy)
+    k_config._WEBENGINE_VERDICT = None
+    k_config._WEBENGINE_STARTED = False
+    k_config._WEBENGINE_DONE.clear()
+    k_config.webengine_is_healthy = lambda force=False: True
     try:
         k._start_webengine_probe()
         verdict = k._webengine_verdict(timeout=5)
         check(verdict is True,
               "the background probe delivers its verdict off-thread")
         k._start_webengine_probe()
-        check(k._WEBENGINE_STARTED,
+        check(k_config._WEBENGINE_STARTED,
               "a second probe start is a no-op")
     finally:
-        (k._WEBENGINE_VERDICT, k._WEBENGINE_STARTED,
-         k.webengine_is_healthy) = saved
+        (k_config._WEBENGINE_VERDICT, k_config._WEBENGINE_STARTED,
+         k_config.webengine_is_healthy) = saved
         if not saved[1]:
-            k._WEBENGINE_DONE.clear()
+            k_config._WEBENGINE_DONE.clear()
 
 
 def test_scribble_slash_no_snap():
@@ -1958,7 +1976,7 @@ def test_page_is_left_alone():
     # touches a loaded results page. Module-wide matching would trip over
     # the WebEngine availability probe, which legitimately calls setHtml in
     # a throwaway subprocess with a 400x300 stub page.
-    page = open("kcircle.py").read()
+    page = _mod_src(k_lens, k_panel)
     panel = _code_only(page[page.index("class ResultsPanel"):])
     for banned in ("runJavaScript", "setHtml", "setZoomFactor",
                    "_RESPONSIVE_CSS", "_responsive_script",
@@ -1984,6 +2002,198 @@ def test_no_zoom_or_reflow():
         check(not hasattr(k.ResultsPanel, gone),
               f"{gone} is no longer part of the panel")
 
+
+
+def test_no_webengine_import_guard():
+    print("\n== importing kcircle without PyQt6-WebEngine does not crash ==")
+    code = (
+        "import sys; "
+        "sys.modules['PyQt6.QtWebEngineCore'] = None; "
+        "sys.modules['PyQt6.QtWebEngineWidgets'] = None; "
+        "import kcircle; "
+        "assert kcircle.HAVE_WEBENGINE is False; "
+        "print('OK')"
+    )
+    env = dict(os.environ)
+    pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = _SRC + (os.pathsep + pp if pp else "")
+    res = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True, text=True, timeout=15, env=env,
+    )
+    check(res.returncode == 0 and "OK" in res.stdout,
+          "import kcircle succeeds when PyQt6-WebEngine is absent")
+
+
+def test_popup_redirect_page():
+    print("\n== popup redirect page handles about:blank and http(s) ==")
+    if not k.HAVE_WEBENGINE:
+        check(True, "WebEngine unavailable - skipping popup redirect check")
+        return
+    from PyQt6.QtWebEngineCore import QWebEnginePage
+
+    parent = k_lens._ExternalPage()
+    popup = parent.createWindow(QWebEnginePage.WebWindowType.WebBrowserTab)
+    check(popup is not None and popup.parent() is parent,
+          "createWindow returns a child redirect page parented to the view page")
+    opened = []
+    saved_open = k_lens.QDesktopServices.openUrl
+    k_lens.QDesktopServices.openUrl = lambda u: (opened.append(u.toString()), True)[1]
+    try:
+        allow_blank = popup.acceptNavigationRequest(
+            QUrl("about:blank"),
+            QWebEnginePage.NavigationType.NavigationTypeLinkClicked,
+            True,
+        )
+        check(allow_blank is True and not opened,
+              "about:blank is allowed through without opening a browser")
+        allow_http = popup.acceptNavigationRequest(
+            QUrl("https://example.com/result"),
+            QWebEnginePage.NavigationType.NavigationTypeLinkClicked,
+            True,
+        )
+        check(allow_http is False and opened == ["https://example.com/result"],
+              "an http(s) popup target opens externally and is cancelled in-page")
+    finally:
+        k_lens.QDesktopServices.openUrl = saved_open
+        parent.deleteLater()
+
+
+def test_on_error_preserves_visual_tab_when_crop_ready():
+    print("\n== OCR error preserves Visual tab when crop already succeeded ==")
+    panel = _panel_at(800)
+    fd, tmp_crop = tempfile.mkstemp(prefix="kcircle-crop-", suffix=".png")
+    os.close(fd)
+    try:
+        panel._crop = tmp_crop
+        panel.web_status.setText("Visual matches loaded")
+        panel.ua_btn.setEnabled(True)
+        panel.on_error("Lens OCR timeout")
+        check(panel.web_status.text() == "Visual matches loaded",
+              "on_error does not clobber web_status when crop is ready")
+        check(panel.ua_btn.isEnabled(),
+              "on_error keeps ua_btn enabled when crop is ready")
+        panel._crop = None
+        panel.on_error("Crop failed")
+        check(not panel.ua_btn.isEnabled()
+              and panel.web_status.text() == "Lens request failed",
+              "on_error still reports and disables ua_btn when crop did not succeed")
+    finally:
+        if os.path.exists(tmp_crop):
+            os.unlink(tmp_crop)
+        panel.close()
+
+
+def test_cycle_scope_invalid_guard():
+    print("\n== cycle_scope guards against invalid persisted scope ==")
+    d = tempfile.mkdtemp(prefix="kcircle-scope-")
+    saved = k_config._settings_path
+    k_config._settings_path = lambda: os.path.join(d, "settings.json")
+    panel = _panel_at(800)
+    try:
+        panel._scope = "bogus-scope"
+        panel.cycle_scope()
+        check(panel._scope in k.CAPTURE_SCOPES,
+              "cycle_scope recovers from an unknown scope without raising")
+    finally:
+        panel.close()
+        k_config._settings_path = saved
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_web_menu_browser_action_http_only():
+    print("\n== context menu Open page in browser requires http(s) ==")
+    if not k.HAVE_WEBENGINE:
+        check(True, "WebEngine unavailable - skipping menu scheme check")
+        return
+    from PyQt6.QtWebEngineWidgets import QWebEngineView
+    from PyQt6.QtWidgets import QMenu, QPushButton, QToolButton
+
+    class Host:
+        _web_menu = k.ResultsPanel._web_menu
+
+        def __init__(self):
+            self.web = QWebEngineView()
+            self.hist_btn = QToolButton()
+            self.back_btn = QPushButton()
+            self.fwd_btn = QPushButton()
+            self.reload_btn = QPushButton()
+            self.home_btn = QPushButton()
+
+    host = Host()
+    captured = {}
+    original = QMenu.exec
+
+    def fake_exec(self, *args, **kwargs):
+        for a in self.actions():
+            if a.text() == "Open page in browser":
+                captured["enabled"] = a.isEnabled()
+
+    QMenu.exec = fake_exec
+    try:
+        host._web_menu(QPoint(5, 5))
+    finally:
+        QMenu.exec = original
+    check(captured.get("enabled") is False,
+          "Open page in browser is disabled on non-http(s) pages")
+
+
+def test_upload_pages_cleaned_on_teardown():
+    print("\n== temporary upload HTML pages are cleaned up on teardown ==")
+    panel = _panel_at(800)
+    fd, tmp_html = tempfile.mkstemp(
+        prefix="kcircle-up-", suffix=".upload.html", dir=k_config._tmpdir
+    )
+    os.close(fd)
+    panel._upload_pages.append(tmp_html)
+    panel._teardown()
+    check(not os.path.exists(tmp_html) and not panel._upload_pages,
+          "teardown deletes tracked .upload.html files")
+    panel.close()
+
+
+def test_modifier_key_release_updates_glow():
+    print("\n== modifier key press/release mid-drag refreshes glow without motion ==")
+    ov = new_overlay(make_scene(), "lasso")
+    ov.mousePressEvent(ev(PRESS, (200, 200), NONE))
+    ov.mouseMoveEvent(ev(MOVE, (450, 320), NONE))
+    before = ov.glow.path.boundingRect()
+    ov.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Shift, SHIFT))
+    during = ov.glow.path.boundingRect()
+    ov.keyReleaseEvent(QKeyEvent(QEvent.Type.KeyRelease, Qt.Key.Key_Shift, NONE))
+    after = ov.glow.path.boundingRect()
+    check(before.width() > 0 and during.width() > 0 and after.width() > 0,
+          "mid-drag modifier key press and release keep the glow path valid")
+    ov.close()
+
+
+def test_scope_non_select_skips_overlay():
+    print("\n== window/screen scope skips flashing the fullscreen overlay ==")
+    raw = _mod_src(k_app)
+    start = raw.index("def on_captured(shot_path):")
+    end = raw.index("def show_panel(", start)
+    body = raw[start:end]
+    check('if scope != "select":' in body
+          and body.index('if scope != "select":') < body.index("ov.show()"),
+          "non-select scopes open the panel directly without showing overlays")
+
+
+def test_ipc_relay_sync_bind_and_stop():
+    print("\n== IPC relay socket binds synchronously and cleans up ==")
+    d = tempfile.mkdtemp(prefix="kcircle-ipc-")
+    saved_sock = k_ipc._RELAY_SOCKET
+    path = os.path.join(d, "kcircle-test.sock")
+    k_ipc._RELAY_SOCKET = path
+    try:
+        k_ipc._start_relay_socket()
+        check(os.path.exists(path) and k_ipc._RELAY_OWNED,
+              "relay socket exists immediately after _start_relay_socket returns")
+        k_ipc._stop_relay_socket()
+        check(not os.path.exists(path) and not k_ipc._RELAY_OWNED,
+              "_stop_relay_socket removes the socket file")
+    finally:
+        k_ipc._RELAY_SOCKET = saved_sock
+        shutil.rmtree(d, ignore_errors=True)
 
 def main():
     # argv[0] is not optional: Chromium aborts with "Argument list is empty"
@@ -2054,6 +2264,15 @@ def main():
     test_slice_overlay_emission()
     test_webengine_probe_background()
     test_scribble_slash_no_snap()
+    test_no_webengine_import_guard()
+    test_popup_redirect_page()
+    test_on_error_preserves_visual_tab_when_crop_ready()
+    test_cycle_scope_invalid_guard()
+    test_web_menu_browser_action_http_only()
+    test_upload_pages_cleaned_on_teardown()
+    test_modifier_key_release_updates_glow()
+    test_scope_non_select_skips_overlay()
+    test_ipc_relay_sync_bind_and_stop()
     print(f"\n{checks - len(fails)}/{checks} checks passed")
     if fails:
         print("FAILURES:")
