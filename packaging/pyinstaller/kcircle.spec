@@ -39,7 +39,7 @@ hiddenimports = [
 ]
 
 a = Analysis(
-    [os.path.join(ROOT, "src", "kcircle", "__main__.py")],
+    [os.path.join(ROOT, "packaging", "pyinstaller", "launcher.py")],
     pathex=[os.path.join(ROOT, "src")],
     binaries=[],
     datas=datas,
