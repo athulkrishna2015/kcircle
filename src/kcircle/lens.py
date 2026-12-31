@@ -6,6 +6,8 @@ import io
 import math
 import os
 import tempfile
+import urllib.parse
+from dataclasses import dataclass
 
 from PyQt6.QtCore import QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
@@ -396,3 +398,101 @@ if config.QWebEnginePage is not None:
 else:
     _PopupRedirectPage = None
     _ExternalPage = None
+
+
+@dataclass(frozen=True)
+class TextWord:
+    """One OCR word on the frozen screenshot, in normalised [0..1] coords."""
+
+    text: str
+    separator: str
+    rect: tuple[float, float, float, float]
+
+
+def google_text_search_url(query: str) -> str:
+    """Build a direct Google Search URL for selected overlay text or multisearch."""
+    cleaned = " ".join((query or "").split())
+    return f"https://www.google.com/search?q={urllib.parse.quote_plus(cleaned)}"
+
+
+def extract_text_words(
+    result: dict | None, img_size: tuple[int, int] | None = None
+) -> list[TextWord]:
+    """Parse chrome-lens-py ``word_data`` into normalised TextWord boxes."""
+    if not isinstance(result, dict):
+        return []
+    raw_words = result.get("word_data") or []
+    iw, ih = img_size if img_size and img_size[0] > 0 and img_size[1] > 0 else (1, 1)
+    words: list[TextWord] = []
+    for entry in raw_words:
+        if not isinstance(entry, dict):
+            continue
+        text = str(entry.get("word") or "").strip()
+        if not text:
+            continue
+        geom = entry.get("geometry")
+        if not isinstance(geom, dict):
+            continue
+        try:
+            cx = float(geom["center_x"])
+            cy = float(geom["center_y"])
+            w = float(geom["width"])
+            h = float(geom["height"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if w <= 0 or h <= 0:
+            continue
+        coord_type = str(geom.get("coordinate_type") or "NORMALIZED").upper()
+        if coord_type == "IMAGE" and iw > 1 and ih > 1:
+            cx, cy, w, h = cx / iw, cy / ih, w / iw, h / ih
+        x1 = max(0.0, min(1.0, cx - w / 2.0))
+        y1 = max(0.0, min(1.0, cy - h / 2.0))
+        x2 = max(0.0, min(1.0, cx + w / 2.0))
+        y2 = max(0.0, min(1.0, cy + h / 2.0))
+        if x2 <= x1 or y2 <= y1:
+            continue
+        sep = str(entry.get("separator") or " ")
+        words.append(TextWord(text=text, separator=sep, rect=(x1, y1, x2, y2)))
+    return words
+
+
+class FullScreenOcrWorker(QThread):
+    """Background OCR over the full frozen screenshot for instant text selection."""
+
+    wordsReady = pyqtSignal(list)
+
+    def __init__(self, shot_path: str):
+        super().__init__()
+        self.shot_path = shot_path
+
+    def run(self):
+        if not self.shot_path or not os.path.exists(self.shot_path):
+            self.wordsReady.emit([])
+            return
+        try:
+            from PIL import Image
+
+            with Image.open(self.shot_path) as im:
+                img_size = (im.width, im.height)
+        except Exception:  # noqa: BLE001
+            img_size = None
+        try:
+            from chrome_lens_py import LensAPI
+
+            async def _fetch():
+                api = LensAPI(timeout=15, max_retries=1)
+                try:
+                    return await api.process_image(
+                        self.shot_path,
+                        output_format="full_text",
+                    )
+                finally:
+                    await api.aclose()
+
+            res = asyncio.run(_fetch())
+            words = extract_text_words(res, img_size=img_size)
+            self.wordsReady.emit(words)
+        except Exception as exc:  # noqa: BLE001
+            if config.logg:
+                config.logg.debug("overlay OCR skipped: %s", exc)
+            self.wordsReady.emit([])

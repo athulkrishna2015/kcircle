@@ -42,6 +42,8 @@ ACCENT = "#d78ce0"
 MUTED = "#9a96a0"
 
 CAPTURE_SCOPES = ["select", "window", "screen"]
+PANEL_LAYOUTS = ("side", "bottom")
+DEFAULT_PANEL_LAYOUT = "side"
 
 # Free-form first: circling by hand is what Circle to Search is named for and
 # it needs no modifier at all. Everything more precise is one keystroke away.
@@ -193,7 +195,12 @@ def load_settings() -> dict:
     ua = data.get("ua")
     if not isinstance(ua, str) or ua not in UA_PRESETS:
         data["ua"] = "desktop"
-    for key in ("snap", "hint", "autocopy"):
+    layout = data.get("layout")
+    if layout is not None and (
+        not isinstance(layout, str) or layout not in PANEL_LAYOUTS
+    ):
+        data["layout"] = DEFAULT_PANEL_LAYOUT
+    for key in ("snap", "hint", "autocopy", "auto_dismiss"):
         if key in data:
             data[key] = data[key] is True
     return data

@@ -3,10 +3,21 @@
 import json
 import os
 
-from PyQt6.QtCore import QRect, QRectF, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QPropertyAnimation,
+    QRect,
+    QRectF,
+    Qt,
+    QTimer,
+    QUrl,
+    pyqtSignal,
+)
 from PyQt6.QtGui import (
     QBrush,
     QColor,
+    QCursor,
     QDesktopServices,
     QGuiApplication,
     QImage,
@@ -166,6 +177,8 @@ class ResultsPanel(QWidget):
         region: tuple,
         translate_to: str | None,
         poly: list | None = None,
+        query_text: str | None = None,
+        layout: str | None = None,
     ):
         super().__init__()
         self.setWindowFlags(
@@ -194,10 +207,32 @@ class ResultsPanel(QWidget):
         self._closing = False
         self._upload_pages = []
         self.worker = None
+        self._query_text = (query_text or "").strip() or None
+        self._expanded = False
+        self._slide_anim = None
+        self._explicit_layout = layout
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(8, 6, 8, 6)
         outer.setSpacing(6)
+
+        # Bottom-sheet drag pill handle (shown in "bottom" Circle to Search mode)
+        self._sheet_handle_wrap = QWidget()
+        sh_row = QHBoxLayout(self._sheet_handle_wrap)
+        sh_row.setContentsMargins(0, 0, 0, 2)
+        sh_row.addStretch(1)
+        self._sheet_handle = QPushButton()
+        self._sheet_handle.setFixedSize(44, 5)
+        self._sheet_handle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._sheet_handle.setToolTip("Expand / collapse results sheet")
+        self._sheet_handle.setStyleSheet(
+            "QPushButton{background:#5f5b6b; border:none; border-radius:2px;}"
+            "QPushButton:hover{background:#8ab4f8;}"
+        )
+        self._sheet_handle.clicked.connect(self.toggle_expand)
+        sh_row.addWidget(self._sheet_handle)
+        sh_row.addStretch(1)
+        outer.addWidget(self._sheet_handle_wrap)
 
         head_row = QHBoxLayout()
         head_row.setSpacing(3)
@@ -208,7 +243,7 @@ class ResultsPanel(QWidget):
         self.min_btn.setToolTip("Minimize to the tray")
         self.min_btn.clicked.connect(self.minimize)
         self.close_btn = QPushButton("\u00d7")
-        self.close_btn.setToolTip("Minimize to the tray (Esc)")
+        self.close_btn.setToolTip("Close results (Esc)")
         self.close_btn.clicked.connect(self.minimize)
         for b in (self.new_btn, self.min_btn, self.close_btn):
             b.setFixedWidth(28)
@@ -298,9 +333,30 @@ class ResultsPanel(QWidget):
         head_row.addWidget(self.close_btn)
         outer.addLayout(head_row)
 
+        # Multisearch / "Add to your search..." pill bar (Google Circle to Search)
+        self.search_strip = QWidget()
+        srow = QHBoxLayout(self.search_strip)
+        srow.setContentsMargins(0, 0, 0, 0)
+        srow.setSpacing(4)
+        self.refine_bar = QLineEdit()
+        self.refine_bar.setPlaceholderText("Add to your search…")
+        self.refine_bar.setClearButtonEnabled(True)
+        self.refine_bar.setFixedHeight(28)
+        self.refine_bar.setStyleSheet(
+            f"QLineEdit{{background:#1b1a20; color:{config.FG};"
+            "border:1px solid #3b3746; border-radius:14px;"
+            "padding:0 12px; font-size:12px;}"
+            "QLineEdit:focus{border-color:#8ab4f8;}"
+        )
+        self.refine_bar.returnPressed.connect(self._submit_refine_search)
+        if self._query_text:
+            self.refine_bar.setText(self._query_text)
+        srow.addWidget(self.refine_bar, 1)
+        outer.addWidget(self.search_strip)
+
         self.stack = QStackedWidget()
         self.stack.setStyleSheet(
-            "QStackedWidget{border:1px solid #34313d;border-radius:6px;}"
+            "QStackedWidget{border:1px solid #34313d;border-radius:8px;}"
         )
         outer.addWidget(self.stack, 1)
 
@@ -356,6 +412,15 @@ class ResultsPanel(QWidget):
         self._autocopy = bool(self._settings0.get("autocopy", False))
         self._ua_mode = self._settings0.get("ua", "desktop")
         self._scope = self._settings0.get("scope", "select")
+        saved_layout = self._explicit_layout or self._settings0.get(
+            "layout", config.DEFAULT_PANEL_LAYOUT
+        )
+        self._layout = (
+            saved_layout
+            if saved_layout in config.PANEL_LAYOUTS
+            else config.DEFAULT_PANEL_LAYOUT
+        )
+        self._auto_dismiss = bool(self._settings0.get("auto_dismiss", True))
         self._tab = self._settings0.get(
             "tab", 1 if config.HAVE_WEBENGINE else 0
         )
@@ -404,8 +469,32 @@ class ResultsPanel(QWidget):
             "desktop - full desktop result layout\n\n"
             "Applies to the Visual matches tab."
         )
+        self.expand_btn = QPushButton("Expand")
+        self.expand_btn.clicked.connect(self.toggle_expand)
+        self.expand_btn.setToolTip(
+            "Toggle between compact overlay drawer and expanded reading view."
+        )
+        self.layout_btn = QPushButton()
+        self.layout_btn.clicked.connect(self.toggle_layout)
+        self.layout_btn.setToolTip(
+            "Switch results drawer position:\n\n"
+            "side   - Desktop Wiggle/Lens side drawer (default)\n"
+            "bottom - Compact Circle to Search bottom sheet (~1/4 screen height)"
+        )
+        self._refresh_layout_btn()
+        self.pin_btn = QPushButton()
+        self.pin_btn.clicked.connect(self.toggle_auto_dismiss)
+        self.pin_btn.setToolTip(
+            "Auto-hide closes the results drawer automatically when you switch "
+            "to another app. Switch to Pinned to keep it open side-by-side."
+        )
+        self._refresh_pin_btn()
+
         for b in (
             self.copy_btn,
+            self.expand_btn,
+            self.layout_btn,
+            self.pin_btn,
             self.mode_btn,
             self.ua_btn,
             self.scope_btn,
@@ -478,6 +567,9 @@ class ResultsPanel(QWidget):
 
         self._controls = [
             self.copy_btn,
+            self.expand_btn,
+            self.layout_btn,
+            self.pin_btn,
             self.mode_btn,
             self.ua_btn,
             self.scope_btn,
@@ -535,6 +627,7 @@ class ResultsPanel(QWidget):
         self._translated = ""
         self._barcodes = []
 
+        self._sheet_handle_wrap.setVisible(self._layout == "bottom")
         self.place_near_cursor()
 
         self._esc = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
@@ -542,28 +635,183 @@ class ResultsPanel(QWidget):
         self._esc.activated.connect(self._esc_pressed)
 
     def _esc_pressed(self):
-        if QApplication.focusWidget() is getattr(self, "url_bar", None):
+        focused = QApplication.focusWidget()
+        if focused is getattr(self, "url_bar", None):
             self.url_bar.clearFocus()
             self._url_revert()
             return
+        if focused is getattr(self, "refine_bar", None):
+            self.refine_bar.clearFocus()
+            return
         self.minimize()
 
+    def _dock_geometry(self, expanded: bool | None = None) -> QRect:
+        """Compute target screen geometry for 'side' or 'bottom' overlay drawer."""
+        if expanded is None:
+            expanded = getattr(self, "_expanded", False)
+        scr = (
+            QGuiApplication.screenAt(QCursor.pos())
+            or QGuiApplication.primaryScreen()
+        )
+        avail = scr.availableGeometry() if scr else QRect(0, 0, 1280, 720)
+        margin = 12
+        if getattr(self, "_layout", config.DEFAULT_PANEL_LAYOUT) == "bottom":
+            w = max(config.MIN_PANEL_W, min(int(avail.width() * 0.62), 960))
+            w = min(w, max(config.MIN_PANEL_W, avail.width() - 2 * margin))
+            if expanded:
+                h = max(
+                    config.MIN_PANEL_H,
+                    min(int(avail.height() * 0.78), avail.height() - 2 * margin),
+                )
+            else:
+                # Compact ~1/4 screen height (desktop-friendly Circle to Search sheet)
+                h = max(config.MIN_PANEL_H, min(int(avail.height() * 0.27), 340))
+                h = min(h, max(config.MIN_PANEL_H, avail.height() - 2 * margin))
+            x = avail.left() + (avail.width() - w) // 2
+            y = avail.bottom() - h - margin + 1
+            return QRect(x, y, w, h)
+        # Default: "side" drawer (Chrome Lens / Chromebook Wiggle to Search)
+        if expanded:
+            w = max(config.MIN_PANEL_W, min(int(avail.width() * 0.58), 920))
+        else:
+            w = max(config.MIN_PANEL_W, min(int(avail.width() * 0.28), 520))
+        w = min(w, max(config.MIN_PANEL_W, avail.width() - 2 * margin))
+        h = max(config.MIN_PANEL_H, avail.height() - 2 * margin)
+        x = avail.right() - w - margin + 1
+        y = avail.top() + margin
+        return QRect(x, y, w, h)
+
+    def _animate_to(self, target: QRect, from_edge: bool = False) -> None:
+        if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+            self.setGeometry(target)
+            return
+        start = QRect(target)
+        if from_edge:
+            if getattr(self, "_layout", "side") == "bottom":
+                start.moveTop(target.bottom() + 24)
+            else:
+                start.moveLeft(target.right() + 24)
+        else:
+            start = self.geometry()
+        self.setGeometry(start)
+        anim = QPropertyAnimation(self, b"geometry", self)
+        anim.setDuration(210)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.setStartValue(start)
+        anim.setEndValue(target)
+        self._slide_anim = anim
+        anim.start()
+
+    def _refresh_layout_btn(self) -> None:
+        self.layout_btn.setText(f"Dock: {self._layout}")
+        if hasattr(self, "_sheet_handle_wrap"):
+            self._sheet_handle_wrap.setVisible(self._layout == "bottom")
+
+    def _refresh_pin_btn(self) -> None:
+        self.pin_btn.setText("Auto-hide" if self._auto_dismiss else "Pinned")
+
+    def toggle_expand(self) -> None:
+        self._expanded = not getattr(self, "_expanded", False)
+        self.expand_btn.setText("Collapse" if self._expanded else "Expand")
+        self._animate_to(self._dock_geometry(self._expanded), from_edge=False)
+
+    def toggle_layout(self) -> None:
+        idx = config.PANEL_LAYOUTS.index(self._layout)
+        self._layout = config.PANEL_LAYOUTS[(idx + 1) % len(config.PANEL_LAYOUTS)]
+        self._settings0 = config._update_settings("layout", self._layout)
+        self._refresh_layout_btn()
+        self._animate_to(self._dock_geometry(self._expanded), from_edge=False)
+        self._footer_flash(f"Drawer: {self._layout}")
+
+    def toggle_auto_dismiss(self) -> None:
+        self._auto_dismiss = not self._auto_dismiss
+        self._settings0 = config._update_settings(
+            "auto_dismiss", self._auto_dismiss
+        )
+        self._refresh_pin_btn()
+        self._footer_flash(
+            "Auto-hide on app switch: on"
+            if self._auto_dismiss
+            else "Drawer pinned open"
+        )
+
+    def _submit_refine_search(self) -> None:
+        query = (self.refine_bar.text() or "").strip()
+        if not query:
+            return
+        self._ocr = query
+        self.text.setText(query)
+        self.copy_btn.setEnabled(True)
+        self.status.setText(f"Google Search: {query[:48]}")
+        url = lens.google_text_search_url(query)
+        if self.web is not None:
+            self._ensure_visual()
+            self.web_status.setText("Searching Google…")
+            self.web_status.setVisible(True)
+            self.web.load(QUrl(url))
+        else:
+            QDesktopServices.openUrl(QUrl(url))
+
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if (
+            e is not None
+            and e.type() == QEvent.Type.ActivationChange
+            and getattr(self, "_auto_dismiss", True)
+            and self.isVisible()
+            and not getattr(self, "_closing", False)
+            and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
+        ):
+            # Delay briefly so opening a context menu or history dropdown
+            # inside the panel does not falsely trigger auto-dismiss.
+            QTimer.singleShot(120, self._maybe_auto_dismiss)
+
+    def _maybe_auto_dismiss(self) -> None:
+        if (
+            not getattr(self, "_auto_dismiss", True)
+            or not self.isVisible()
+            or getattr(self, "_closing", False)
+        ):
+            return
+        if (
+            QApplication.activeWindow() is None
+            and QApplication.activePopupWidget() is None
+        ):
+            self.minimize()
+
     def show_results(self):
-        """Kick off the Lens request and make the panel visible."""
+        """Kick off the search (instant text search or Lens crop) and slide open."""
         if getattr(self, "_started", False):
             return
         self._started = True
-        self.worker = lens.LensWorker(
-            self.shot_path, self.region, self._translate_to, self._poly
-        )
-        self.worker.done.connect(self.on_result)
-        self.worker.failed.connect(self.on_error)
-        self.worker.partial.connect(self._on_partial)
-        lens._ACTIVE_WORKERS.add(self.worker)
-        self.worker.finished.connect(
-            lambda w=self.worker: lens._ACTIVE_WORKERS.discard(w)
-        )
-        self.worker.start()
+        target = self._dock_geometry(self._expanded)
+        self._animate_to(target, from_edge=True)
+        if self._query_text:
+            self.shimmer.stop()
+            self.shimmer.hide()
+            self._ocr = self._query_text
+            self.text.setText(self._query_text)
+            self.copy_btn.setEnabled(True)
+            self.status.setText("Selected text")
+            if self._autocopy:
+                QApplication.clipboard().setText(self._query_text)
+            if self.web is not None:
+                self._ensure_visual()
+                self.web_status.setText("Searching Google…")
+                self.web_status.setVisible(True)
+                self.web.load(QUrl(lens.google_text_search_url(self._query_text)))
+        else:
+            self.worker = lens.LensWorker(
+                self.shot_path, self.region, self._translate_to, self._poly
+            )
+            self.worker.done.connect(self.on_result)
+            self.worker.failed.connect(self.on_error)
+            self.worker.partial.connect(self._on_partial)
+            lens._ACTIVE_WORKERS.add(self.worker)
+            self.worker.finished.connect(
+                lambda w=self.worker: lens._ACTIVE_WORKERS.discard(w)
+            )
+            self.worker.start()
         self.show()
         self.raise_()
         self.activateWindow()

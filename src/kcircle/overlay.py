@@ -15,9 +15,9 @@ from PyQt6.QtGui import (
     QPixmap,
     QRadialGradient,
 )
-from PyQt6.QtWidgets import QLabel, QWidget
+from PyQt6.QtWidgets import QApplication, QLabel, QPushButton, QWidget
 
-from . import config, detect, screenshot
+from . import config, detect, lens, screenshot
 
 
 class GlowTrail:
@@ -122,6 +122,7 @@ class SelectionOverlay(QWidget):
     copyOnly = pyqtSignal(tuple)
     cancelled = pyqtSignal()
     missed = pyqtSignal()
+    textSelected = pyqtSignal(str, tuple)
 
     def __init__(self, shot_path: str | None = None):
         super().__init__()
@@ -219,13 +220,30 @@ class SelectionOverlay(QWidget):
         )
         self._hint_text = hint.text()
         hint.setStyleSheet(
-            "color:#ffffff; background:#000000aa; padding:6px 12px;"
+            "color:#f1f3f4; background:rgba(28, 27, 34, 215);"
+            "border:1px solid rgba(255, 255, 255, 38); border-radius:16px;"
+            "padding:7px 14px;"
         )
-        hint.setFont(QFont("", 11))
+        hint.setFont(QFont("", 10))
         hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         hint.adjustSize()
-        hint.move(24, 24)
+        hint.move(24, 20)
         hint.raise_()
+
+        self.close_overlay_btn = QPushButton("×", self)
+        self.close_overlay_btn.setToolTip("Close Circle to Search (Esc)")
+        self.close_overlay_btn.setFixedSize(34, 34)
+        self.close_overlay_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.close_overlay_btn.setStyleSheet(
+            "QPushButton{color:#f1f3f4; background:rgba(28, 27, 34, 220);"
+            "border:1px solid rgba(255, 255, 255, 45); border-radius:17px;"
+            "font-size:18px; font-weight:500; padding-bottom:2px;}"
+            "QPushButton:hover{background:rgba(66, 133, 244, 220);"
+            "border-color:rgba(138, 180, 248, 220);}"
+        )
+        self.close_overlay_btn.clicked.connect(self.cancelled.emit)
+        self._place_overlay_chrome()
+
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
         self.glow = GlowTrail()
         self._glow_timer = QTimer(self)
@@ -235,6 +253,20 @@ class SelectionOverlay(QWidget):
         self._hover_timer = QTimer(self)
         self._hover_timer.timeout.connect(self._hover_tick)
         self._hint = hint
+
+        # Instant on-overlay text selection (Circle to Search / Chrome Lens)
+        self.text_words = []
+        self._ocr_worker = None
+        self._hover_word_idx = None
+        self._text_sel_anchor = None
+        self._text_sel_end = None
+        self._pointer_shown = False
+
+        # Subtle Google Circle to Search ambient rim glow on entry
+        self._rim_phase = 0.0
+        self._rim_alpha = 1.0
+        self._rim_timer = QTimer(self)
+        self._rim_timer.timeout.connect(self._rim_tick)
 
     def set_shot(
         self, shot_path: str, scan: bool = True, slice_dev=None
@@ -315,8 +347,143 @@ class SelectionOverlay(QWidget):
         self.shot_path = shot_path
         if scan:
             self._start_object_scan(shot_path)
+            self._start_text_scan(shot_path)
         self.update()
         return True
+
+
+    def _place_overlay_chrome(self):
+        btn = getattr(self, "close_overlay_btn", None)
+        if btn is not None:
+            btn.move(max(12, self.width() - btn.width() - 20), 18)
+            btn.raise_()
+
+
+    def set_text_words(self, words) -> None:
+        """Install selectable OCR word boxes (normalised [0..1] rects)."""
+        self.text_words = list(words or [])
+        self._hover_word_idx = None
+        self._text_sel_anchor = None
+        self._text_sel_end = None
+        self.update()
+
+    def _start_text_scan(self, shot_path: str) -> None:
+        if os.environ.get("KCIRCLE_NO_OVERLAY_OCR") == "1":
+            return
+        if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+            return
+        old = getattr(self, "_ocr_worker", None)
+        if old is not None:
+            try:
+                old.wordsReady.disconnect(self.set_text_words)
+            except (TypeError, RuntimeError):
+                pass
+        worker = lens.FullScreenOcrWorker(shot_path)
+        detect._SCANNERS.add(worker)
+        worker.finished.connect(lambda w=worker: detect._SCANNERS.discard(w))
+        worker.wordsReady.connect(self.set_text_words)
+        self._ocr_worker = worker
+        worker.start()
+
+    def attach_ocr_worker(self, worker) -> None:
+        """Share an already-started FullScreenOcrWorker across per-screen overlays."""
+        if worker is None:
+            return
+        old = getattr(self, "_ocr_worker", None)
+        if old is not None:
+            try:
+                old.wordsReady.disconnect(self.set_text_words)
+            except (TypeError, RuntimeError):
+                pass
+        self._ocr_worker = worker
+        worker.wordsReady.connect(self.set_text_words)
+
+    def _word_index_at(self, pos, pad_px: float = 4.0):
+        """Return index into self.text_words under widget point `pos`, or None."""
+        if not self.text_words:
+            return None
+        px, py = float(pos.x()), float(pos.y())
+        for idx, word in enumerate(self.text_words):
+            r = self._local_px_rect(word.rect)
+            if (
+                r.left() - pad_px <= px <= r.right() + pad_px
+                and r.top() - pad_px <= py <= r.bottom() + pad_px
+            ):
+                return idx
+        return None
+
+    def _nearest_word_index(self, pos):
+        """Return closest word index to widget point `pos` during text drag."""
+        exact = self._word_index_at(pos, pad_px=8.0)
+        if exact is not None:
+            return exact
+        if not self.text_words:
+            return None
+        px, py = float(pos.x()), float(pos.y())
+        best_idx = None
+        best_dist = float("inf")
+        for idx, word in enumerate(self.text_words):
+            r = self._local_px_rect(word.rect)
+            cx = max(r.left(), min(px, r.right()))
+            cy = max(r.top(), min(py, r.bottom()))
+            d = (px - cx) ** 2 + (py - cy) ** 2
+            if d < best_dist:
+                best_dist = d
+                best_idx = idx
+        return best_idx
+
+    def _selected_text_payload(self):
+        """Return (joined_text, normalised_bbox) for active text selection."""
+        if self._text_sel_anchor is None or self._text_sel_end is None:
+            return "", None
+        lo = min(self._text_sel_anchor, self._text_sel_end)
+        hi = max(self._text_sel_anchor, self._text_sel_end)
+        span = self.text_words[lo : hi + 1]
+        if not span:
+            return "", None
+        parts = []
+        for i, w in enumerate(span):
+            parts.append(w.text)
+            if i + 1 < len(span):
+                parts.append(w.separator or " ")
+        text = "".join(parts).strip()
+        x1 = min(w.rect[0] for w in span)
+        y1 = min(w.rect[1] for w in span)
+        x2 = max(w.rect[2] for w in span)
+        y2 = max(w.rect[3] for w in span)
+        return text, (x1, y1, x2, y2)
+
+    def _rim_tick(self):
+        self._rim_phase = (self._rim_phase + 0.03) % 1.0
+        self._rim_alpha = max(0.32, self._rim_alpha - 0.012)
+        self.update()
+        if self._rim_alpha <= 0.32 and self._rim_timer.isActive():
+            self._rim_timer.stop()
+
+    def _paint_rim_glow(self, p: QPainter):
+        if self._rim_alpha <= 0.02:
+            return
+        w, h = float(self.width()), float(self.height())
+        if w <= 2 or h <= 2:
+            return
+        grad = QLinearGradient(0.0, 0.0, w, h)
+        shift = self._rim_phase
+        colors = (
+            (0.0, QColor(66, 133, 244, int(150 * self._rim_alpha))),
+            (0.28, QColor(197, 138, 249, int(145 * self._rim_alpha))),
+            (0.55, QColor(234, 67, 53, int(120 * self._rim_alpha))),
+            (0.78, QColor(251, 188, 4, int(120 * self._rim_alpha))),
+            (1.0, QColor(52, 168, 83, int(135 * self._rim_alpha))),
+        )
+        for stop, col in colors:
+            grad.setColorAt((stop + shift) % 1.0, col)
+        p.save()
+        pen = QPen(QBrush(grad), 6.0)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(QRectF(3.0, 3.0, w - 6.0, h - 6.0))
+        p.restore()
 
     def attach_scanner(self, scanner) -> None:
         """Share an already-started ObjectWorker across per-screen overlays."""
@@ -378,11 +545,19 @@ class SelectionOverlay(QWidget):
         self._scanner.start()
 
     def _show_pointer(self):
-        self.setCursor(Qt.CursorShape.CrossCursor)
+        self._pointer_shown = True
+        if self._hover_word_idx is not None:
+            self.setCursor(Qt.CursorShape.IBeamCursor)
+        else:
+            self.setCursor(Qt.CursorShape.CrossCursor)
 
     def showEvent(self, e):
         super().showEvent(e)
+        self._place_overlay_chrome()
         self._unblank.start(config.POINTER_REVEAL_MS)
+        if os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+            self._rim_alpha = 1.0
+            self._rim_timer.start(30)
 
     def _glow_tick(self):
         self.glow.t = (self.glow.t + 0.022) % 1.0
@@ -394,6 +569,19 @@ class SelectionOverlay(QWidget):
 
     # hover -------------------------------------------------------------
     def _update_hover(self, pos):
+        w_idx = self._word_index_at(pos) if self.origin is None else None
+        if w_idx != self._hover_word_idx:
+            self._hover_word_idx = w_idx
+            if self._pointer_shown:
+                self.setCursor(
+                    Qt.CursorShape.IBeamCursor
+                    if w_idx is not None
+                    else Qt.CursorShape.CrossCursor
+                )
+            self.update()
+        if w_idx is not None:
+            self._set_hover(None)
+            return
         obj = None
         if (
             self.origin is None
@@ -502,9 +690,7 @@ class SelectionOverlay(QWidget):
         return box
 
     def resizeEvent(self, e):
-        hint = getattr(self, "_hint", None)
-        if hint is not None:
-            hint.adjustSize()
+        self._place_overlay_chrome()
         super().resizeEvent(e)
         hover = getattr(self, "_hover", None)
         if hover is not None:
@@ -608,9 +794,38 @@ class SelectionOverlay(QWidget):
             p.drawPixmap(self.rect(), self.shot)
             p.restore()
 
+        # Instant on-overlay text highlights (hovered word & active selection)
+        if self.text_words:
+            if (
+                self._text_sel_anchor is not None
+                and self._text_sel_end is not None
+            ):
+                lo = min(self._text_sel_anchor, self._text_sel_end)
+                hi = max(self._text_sel_anchor, self._text_sel_end)
+                p.save()
+                p.setPen(QPen(QColor(138, 180, 248, 220), 1.2))
+                p.setBrush(QColor(66, 133, 244, 118))
+                for word in self.text_words[lo : hi + 1]:
+                    r = self._local_px_rect(word.rect).adjusted(-2, -1, 2, 1)
+                    p.drawRoundedRect(r, 4, 4)
+                p.restore()
+            elif (
+                self._hover_word_idx is not None
+                and 0 <= self._hover_word_idx < len(self.text_words)
+            ):
+                p.save()
+                p.setPen(QPen(QColor(138, 180, 248, 140), 1.0))
+                p.setBrush(QColor(66, 133, 244, 52))
+                r = self._local_px_rect(
+                    self.text_words[self._hover_word_idx].rect
+                ).adjusted(-2, -1, 2, 1)
+                p.drawRoundedRect(r, 4, 4)
+                p.restore()
+
         self.glow.paint(p)
         if self._hover is not None and self.hover_glow.drawing:
             self.hover_glow.paint(p)
+        self._paint_rim_glow(p)
         p.end()
 
     def _shape(self):
@@ -646,8 +861,26 @@ class SelectionOverlay(QWidget):
         if self.origin is not None:
             return
         pos = self._clamp_point(e.position().toPoint())
-        self._apply_modifiers(e.modifiers())
-        self._tmp_copy = self._is_copy_only(e.modifiers())
+        mods = e.modifiers()
+        shape_mod = bool(
+            mods
+            & (
+                Qt.KeyboardModifier.ShiftModifier
+                | Qt.KeyboardModifier.ControlModifier
+                | Qt.KeyboardModifier.AltModifier
+            )
+        )
+        word_idx = None if shape_mod else self._word_index_at(pos)
+        if word_idx is not None:
+            self._tmp_copy = self._is_copy_only(mods)
+            self._set_hover(None)
+            self._text_sel_anchor = word_idx
+            self._text_sel_end = word_idx
+            self._last_mouse_pos = pos
+            self.update()
+            return
+        self._apply_modifiers(mods)
+        self._tmp_copy = self._is_copy_only(mods)
         self._set_hover(None)
         self._last_move_mode = None
         self.path = [pos]
@@ -661,6 +894,17 @@ class SelectionOverlay(QWidget):
     def mouseMoveEvent(self, e):
         pos = self._clamp_point(e.position().toPoint())
         self._last_mouse_pos = pos
+        if self._text_sel_anchor is not None:
+            if not (e.buttons() & Qt.MouseButton.LeftButton):
+                self._text_sel_anchor = None
+                self._text_sel_end = None
+                self.update()
+                return
+            idx = self._nearest_word_index(pos)
+            if idx is not None and idx != self._text_sel_end:
+                self._text_sel_end = idx
+                self.update()
+            return
         if self.origin is not None and not (
             e.buttons() & Qt.MouseButton.LeftButton
         ):
@@ -689,6 +933,20 @@ class SelectionOverlay(QWidget):
 
     def mouseReleaseEvent(self, e):
         if e.button() != Qt.MouseButton.LeftButton:
+            return
+        if self._text_sel_anchor is not None:
+            text, bbox = self._selected_text_payload()
+            copy_only = self._tmp_copy or self._is_copy_only(e.modifiers())
+            self._text_sel_anchor = None
+            self._text_sel_end = None
+            self._tmp_copy = False
+            self.update()
+            if text and bbox is not None:
+                if copy_only:
+                    QApplication.clipboard().setText(text)
+                    self.cancelled.emit()
+                else:
+                    self.textSelected.emit(text, bbox)
             return
         if self.origin is None:
             return

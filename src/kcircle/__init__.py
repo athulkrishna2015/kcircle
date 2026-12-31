@@ -4,6 +4,7 @@ from .app import _tray_icon, main
 from .config import (
     CAPTURE_SCOPES,
     DEFAULT_MODE,
+    DEFAULT_PANEL_LAYOUT,
     DESKTOP_UA,
     HAVE_WEBENGINE,
     MAX_PANEL_H,
@@ -12,6 +13,7 @@ from .config import (
     MIN_PANEL_W,
     MOBILE_UA,
     PANEL_H,
+    PANEL_LAYOUTS,
     PANEL_W,
     POINTER_REVEAL_MS,
     UA_PRESETS,
@@ -32,11 +34,15 @@ from .config import (
 )
 from .detect import ObjectBox, _ellipse_poly, detect_objects
 from .lens import (
+    FullScreenOcrWorker,
     LensWorker,
+    TextWord,
     _allow_local_lens_upload,
     _upload_page,
     crop_region,
     decode_barcodes,
+    extract_text_words,
+    google_text_search_url,
 )
 from .overlay import SelectionOverlay
 from .panel import DragBar, ResultsPanel
@@ -52,6 +58,10 @@ from .screenshot import (
 __all__ = [
     "CAPTURE_SCOPES",
     "DEFAULT_MODE",
+    "DEFAULT_PANEL_LAYOUT",
+    "FullScreenOcrWorker",
+    "PANEL_LAYOUTS",
+    "TextWord",
     "DESKTOP_UA",
     "DragBar",
     "HAVE_WEBENGINE",
@@ -89,6 +99,8 @@ __all__ = [
     "clamp_panel_size",
     "crop_region",
     "decode_barcodes",
+    "extract_text_words",
+    "google_text_search_url",
     "detect_objects",
     "load_settings",
     "logg",

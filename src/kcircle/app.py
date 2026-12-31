@@ -290,11 +290,15 @@ def main():
                             "geometry"
                         )
                         return
-                # Fan out the single full-desktop object scan to all outputs.
+                # Fan out the single full-desktop object & OCR scans to all outputs.
                 shared_scanner = getattr(overlays[0], "_scanner", None)
                 if shared_scanner is not None:
                     for ov in overlays[1:]:
                         ov.attach_scanner(shared_scanner)
+                shared_ocr = getattr(overlays[0], "_ocr_worker", None)
+                if shared_ocr is not None:
+                    for ov in overlays[1:]:
+                        ov.attach_ocr_worker(shared_ocr)
             elif not overlays[0].set_shot(shot_path, scan=True):
                 on_capture_failed(
                     "captured image does not match the screen geometry"
@@ -334,7 +338,7 @@ def main():
                         scr.availableGeometry() if scr else None,
                     )
 
-        def show_panel(shot_path, region, poly):
+        def show_panel(shot_path, region, poly, query_text=None):
             if config.HAVE_WEBENGINE and config._webengine_verdict() is not True:
                 config.logg.warning(
                     "QtWebEngine is installed but crashes on this system "
@@ -352,7 +356,9 @@ def main():
                     config._remove_tmp_file(getattr(old, "_crop", None))
                     config._remove_tmp_file(getattr(old, "shot_path", None))
                 old.deleteLater()
-            new = panel.ResultsPanel(shot_path, region, translate_to, poly)
+            new = panel.ResultsPanel(
+                shot_path, region, translate_to, poly, query_text=query_text
+            )
             new._tray_available = QSystemTrayIcon.isSystemTrayAvailable()
             new.newCapture.connect(begin_capture)
 
@@ -385,6 +391,13 @@ def main():
                 f"{len(poly)}pts" if poly else "none",
             )
             show_panel(shot, region, poly)
+
+        def on_text_selected(text, region):
+            if shot is None:
+                return
+            close_overlays()
+            config.logg.info("overlay text selected (%d chars)", len(text))
+            show_panel(shot, region, None, query_text=text)
 
         def on_copy_only(selection):
             if shot is None:
@@ -481,6 +494,7 @@ def main():
 
         for ov in overlays:
             ov.picked.connect(on_pick)
+            ov.textSelected.connect(on_text_selected)
             ov.copyOnly.connect(on_copy_only)
             ov.cancelled.connect(on_cancel)
             ov.hide()

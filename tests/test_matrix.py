@@ -2414,6 +2414,304 @@ def test_cross_platform_config_and_cli():
     check(r_list.returncode == 0 and "Available capture backends:" in r_list.stdout,
           "python -m kcircle --list-backends prints detected backends")
 
+
+
+
+def test_extract_text_words_and_search_url():
+    print("\n== full-screen OCR word extraction and Google Search URL ==")
+
+    raw_norm = {
+        "word_data": [
+            {
+                "word": "Hello",
+                "separator": " ",
+                "geometry": {
+                    "center_x": 0.40,
+                    "center_y": 0.20,
+                    "width": 0.10,
+                    "height": 0.04,
+                    "coordinate_type": "NORMALIZED",
+                },
+            },
+            {
+                "word": "world",
+                "separator": " ",
+                "geometry": {
+                    "center_x": 0.60,
+                    "center_y": 0.20,
+                    "width": 0.12,
+                    "height": 0.04,
+                    "coordinate_type": "NORMALIZED",
+                },
+            },
+            {
+                "word": "second",
+                "geometry": {
+                    "center_x": 0.20,
+                    "center_y": 0.50,
+                    "width": 0.14,
+                    "height": 0.05,
+                    "coordinate_type": "NORMALIZED",
+                },
+            },
+        ]
+    }
+    words = k.extract_text_words(raw_norm, (1000, 500))
+    check(len(words) == 3, f"extracts all normalized words ({len(words)})")
+    check(
+        [w.text for w in words] == ["Hello", "world", "second"],
+        "sorts words in reading order",
+    )
+    check(
+        abs(words[0].rect[0] - 0.35) < 1e-6 and abs(words[0].rect[2] - 0.45) < 1e-6,
+        "normalized box maps to fractions",
+    )
+
+    raw_img = {
+        "word_data": [
+            {
+                "word": "PixelWord",
+                "geometry": {
+                    "center_x": 500.0,
+                    "center_y": 250.0,
+                    "width": 200.0,
+                    "height": 50.0,
+                    "coordinate_type": "IMAGE",
+                },
+            }
+        ]
+    }
+    img_words = k.extract_text_words(raw_img, (1000, 500))
+    check(len(img_words) == 1, "extracts IMAGE-coordinate words")
+    check(
+        abs(img_words[0].rect[0] - 0.4) < 1e-6
+        and abs(img_words[0].rect[1] - 0.45) < 1e-6,
+        "IMAGE coordinates normalize by img_size",
+    )
+
+    url = k.google_text_search_url("KDE Plasma Wayland")
+    check(
+        url.startswith("https://www.google.com/search?q=KDE+Plasma+Wayland"),
+        "builds Google Search URL",
+    )
+
+
+def test_overlay_instant_text_selection(scene: str):
+    print("\n== instant text selection and close button on overlay ==")
+    ov = k.SelectionOverlay(scene)
+    ov._show_pointer()
+    W, H = ov.width(), ov.height()
+    ov.set_text_words(
+        [
+            k.TextWord("Circle", " ", (0.10, 0.20, 0.22, 0.26)),
+            k.TextWord("to", " ", (0.24, 0.20, 0.30, 0.26)),
+            k.TextWord("Search", " ", (0.32, 0.20, 0.46, 0.26)),
+        ]
+    )
+
+    text_hits = []
+    shape_hits = []
+    cancelled = []
+    ov.textSelected.connect(lambda t, b: text_hits.append((t, b)))
+    ov.picked.connect(lambda *a: shape_hits.append(a))
+    ov.cancelled.connect(lambda: cancelled.append(True))
+
+    # Hovering over word 0 sets _hover_word_idx and I-beam cursor
+    w0_pt = (0.15 * W, 0.23 * H)
+    ov.mouseMoveEvent(
+        QMouseEvent(
+            MOVE,
+            QPointF(*w0_pt),
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.NoButton,
+            NONE,
+        )
+    )
+    check(ov._hover_word_idx == 0, "hovering text sets _hover_word_idx")
+    check(
+        ov.cursor().shape() == Qt.CursorShape.IBeamCursor,
+        "hovering text switches cursor to I-beam",
+    )
+
+    # Drag-select from "Circle" to "Search" -> emits textSelected immediately
+    w2_pt = (0.38 * W, 0.23 * H)
+    ov.mousePressEvent(ev(PRESS, w0_pt))
+    ov.mouseMoveEvent(ev(MOVE, w2_pt))
+    ov.mouseReleaseEvent(ev(RELEASE, w2_pt))
+    check(len(text_hits) == 1, "dragging across words emits textSelected")
+    check(
+        bool(text_hits) and text_hits[0][0] == "Circle to Search",
+        "selected text joins words in reading order",
+    )
+    check(not shape_hits, "text selection does not emit shape selected")
+
+    # Holding Super while selecting text copies directly to clipboard
+    cb = QApplication.clipboard()
+    cb.setText("sentinel")
+    ov2 = k.SelectionOverlay(scene)
+    ov2.resize(800, 600)
+    ov2.set_text_words([k.TextWord("CopiedWord", " ", (0.10, 0.20, 0.30, 0.26))])
+    t2 = []
+    ov2.textSelected.connect(lambda t, b: t2.append(t))
+    pt = (0.18 * ov2.width(), 0.23 * ov2.height())
+    super_mod = Qt.KeyboardModifier.MetaModifier
+    ov2.mousePressEvent(ev(PRESS, pt, mods=super_mod))
+    ov2.mouseReleaseEvent(ev(RELEASE, pt, mods=super_mod))
+    check(cb.text() == "CopiedWord", "Super+text select copies directly to clipboard")
+    check(not t2, "Super+text select does not emit textSelected")
+
+    # Holding Shift over text overrides to shape draw instead of text select
+    ov3 = k.SelectionOverlay(scene)
+    ov3.resize(800, 600)
+    ov3.set_text_words([k.TextWord("Circle", " ", (0.10, 0.20, 0.22, 0.26))])
+    s3, t3 = [], []
+    ov3.picked.connect(lambda *a: s3.append(a))
+    ov3.textSelected.connect(lambda t, b: t3.append(t))
+    end_pt = (0.55 * ov3.width(), 0.65 * ov3.height())
+    ov3.mousePressEvent(ev(PRESS, w0_pt, mods=SHIFT))
+    ov3.mouseMoveEvent(ev(MOVE, end_pt, mods=SHIFT))
+    ov3.mouseReleaseEvent(ev(RELEASE, end_pt, mods=SHIFT))
+    check(len(s3) == 1 and not t3, "Shift+drag over text still draws a shape")
+
+    # Close × button on overlay emits cancelled
+    ov4 = k.SelectionOverlay(scene)
+    ov4.resize(800, 600)
+    c4 = []
+    ov4.cancelled.connect(lambda: c4.append(True))
+    ov4.close_overlay_btn.click()
+    check(len(c4) == 1, "overlay × close button emits cancelled")
+
+
+def test_results_drawer_circle_and_wiggle_ux(scene: str):
+    import json
+    from unittest import mock
+
+    print("\n== results drawer: side/bottom dock, expand, auto-hide, multisearch ==")
+    old_xdg = os.environ.get("XDG_CONFIG_HOME")
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ["XDG_CONFIG_HOME"] = tmp
+        try:
+            p = k.ResultsPanel(
+                scene,
+                (0.1, 0.1, 0.4, 0.4),
+                None,
+                query_text="Circle to Search",
+            )
+            p.show()
+            p.show_results()
+            QApplication.processEvents()
+
+            # Default layout is desktop Wiggle/Lens side drawer
+            check(p._layout == "side", f"default drawer layout is side ({p._layout})")
+            check(
+                not p._sheet_handle_wrap.isVisible(),
+                "sheet drag handle is hidden in side layout",
+            )
+            side_compact = p._dock_geometry(expanded=False)
+            side_expanded = p._dock_geometry(expanded=True)
+            check(
+                side_expanded.width() > side_compact.width(),
+                "expanded side drawer is wider than compact side drawer",
+            )
+
+            # Instant query_text launch skips LensWorker and populates search UI
+            check(p.worker is None, "query_text launch does not start LensWorker")
+            check(
+                p.refine_bar.text() == "Circle to Search",
+                "query_text populates refine_bar",
+            )
+            check(p.copy_btn.isEnabled(), "query_text enables Copy text")
+            check(
+                p.status.text() == "Selected text",
+                "query_text sets Google Search status",
+            )
+
+            # Switch to bottom sheet (~1/4 screen height) and verify persistence
+            p.toggle_layout()
+            check(p._layout == "bottom", "toggle_layout switches to bottom")
+            check(
+                p._sheet_handle_wrap.isVisible(),
+                "sheet drag handle becomes visible in bottom layout",
+            )
+            cfg_file = os.path.join(k._config_dir(), "settings.json")
+            saved = json.loads(open(cfg_file, encoding="utf-8").read())
+            check(saved.get("layout") == "bottom", "layout preference is persisted")
+
+            bot_compact = p._dock_geometry(expanded=False)
+            bot_expanded = p._dock_geometry(expanded=True)
+            check(
+                bot_expanded.height() > bot_compact.height(),
+                "bottom compact sheet is shorter than expanded bottom sheet",
+            )
+
+            # Expand / Collapse button toggles state and label
+            check(p.expand_btn.text() == "Expand", "expand button starts as Expand")
+            p.toggle_expand()
+            check(
+                p.expand_btn.text() == "Collapse",
+                "toggle_expand switches label to Collapse",
+            )
+            p.toggle_expand()
+            check(
+                p.expand_btn.text() == "Expand",
+                "second toggle_expand restores Expand",
+            )
+
+            # Auto-hide vs Pinned toggle and persistence
+            check(p._auto_dismiss is True, "auto_dismiss defaults to True")
+            check(p.pin_btn.text() == "Auto-hide", "pin button starts as Auto-hide")
+            p.toggle_auto_dismiss()
+            check(
+                p.pin_btn.text() == "Pinned",
+                "toggle_auto_dismiss switches to Pinned",
+            )
+            saved2 = json.loads(open(cfg_file, encoding="utf-8").read())
+            check(
+                saved2.get("auto_dismiss") is False,
+                "auto_dismiss preference is persisted",
+            )
+
+            # _maybe_auto_dismiss respects Pinned vs Auto-hide
+            with (
+                mock.patch.object(QApplication, "activeWindow", return_value=None),
+                mock.patch.object(
+                    QApplication, "activePopupWidget", return_value=None
+                ),
+            ):
+                p._maybe_auto_dismiss()
+                check(p.isVisible(), "Pinned drawer stays visible on app switch")
+                p.toggle_auto_dismiss()  # back to Auto-hide
+                p._maybe_auto_dismiss()
+                check(not p.isVisible(), "Auto-hide drawer minimizes on app switch")
+
+            # Multisearch "Add to your search..." submission updates query
+            if p.web is not None:
+                with mock.patch.object(p.web, "load") as load_url:
+                    p.refine_bar.setText("Circle to Search desktop")
+                    p._submit_refine_search()
+                    check(
+                        p._ocr == "Circle to Search desktop",
+                        "refine search updates OCR text",
+                    )
+                    check(load_url.called, "refine search loads Google Search URL")
+            else:
+                with mock.patch.object(k_panel.QDesktopServices, "openUrl") as open_url:
+                    p.refine_bar.setText("Circle to Search desktop")
+                    p._submit_refine_search()
+                    check(
+                        p._ocr == "Circle to Search desktop",
+                        "refine search updates OCR text",
+                    )
+                    check(open_url.called, "refine search opens Google Search URL")
+
+            p.close()
+        finally:
+            if old_xdg is None:
+                os.environ.pop("XDG_CONFIG_HOME", None)
+            else:
+                os.environ["XDG_CONFIG_HOME"] = old_xdg
+
+
 def main():
     # argv[0] is not optional: Chromium aborts with "Argument list is empty"
     # if it cannot find a program name, which takes the whole run down.
@@ -2495,6 +2793,9 @@ def main():
     test_universal_capture_backends()
     test_capture_fallback_and_custom_cmd()
     test_cross_platform_config_and_cli()
+    test_extract_text_words_and_search_url()
+    test_overlay_instant_text_selection(scene)
+    test_results_drawer_circle_and_wiggle_ux(scene)
     print(f"\n{checks - len(fails)}/{checks} checks passed")
     if fails:
         print("FAILURES:")
