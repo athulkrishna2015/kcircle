@@ -17,7 +17,7 @@ from PyQt6.QtGui import (
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from . import config, detect, ipc, lens, overlay, panel, screenshot
+from . import config, detect, ipc, lens, offline_ocr, overlay, panel, screenshot
 
 
 def _tray_icon() -> QIcon:
@@ -58,6 +58,11 @@ def main():
     if "--list-backends" in args:
         backends = screenshot.detect_capture_backends()
         print("Available capture backends:", ", ".join(backends) or "(none)")
+        ocr_engines = offline_ocr.detect_offline_ocr_engines()
+        print(
+            "Available offline OCR engines:",
+            ", ".join(ocr_engines) or "(none)",
+        )
         return 0
     if "--help" in args or "-h" in args:
         print(

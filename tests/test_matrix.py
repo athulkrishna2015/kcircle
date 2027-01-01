@@ -2712,6 +2712,115 @@ def test_results_drawer_circle_and_wiggle_ux(scene: str):
                 os.environ["XDG_CONFIG_HOME"] = old_xdg
 
 
+
+def test_offline_ocr_fallback(scene: str):
+    from unittest import mock
+
+    from kcircle import offline_ocr as k_off
+
+    print("\n== offline CPU OCR fallback (Indra Tiny / RapidOCR / Tesseract) ==")
+
+    # Line-to-word proportional splitting
+    words = k_off._split_line_to_words(
+        "Indra Tiny OCR", (100, 200, 400, 240), (1000, 500)
+    )
+    check(len(words) == 3, f"splits line bbox into 3 word boxes ({len(words)})")
+    check(
+        [w.text for w in words] == ["Indra", "Tiny", "OCR"],
+        "preserves word order from line split",
+    )
+    check(
+        0.09 < words[0].rect[0] < words[0].rect[2] < words[2].rect[2] < 0.41,
+        "proportional word boxes stay ordered within line bounds",
+    )
+
+    # Tesseract TSV parser produces exact word boxes
+    tsv = (
+        "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\t"
+        "left\ttop\twidth\theight\tconf\ttext\n"
+        "5\t1\t1\t1\t1\t1\t100\t50\t80\t20\t95\tHello\n"
+        "5\t1\t1\t1\t1\t2\t200\t50\t90\t20\t94\tOffline\n"
+    )
+    t_text, t_words = k_off._parse_tesseract_tsv(tsv, (1000, 500))
+    check(t_text == "Hello Offline", f"tesseract TSV joins text ({t_text!r})")
+    check(len(t_words) == 2, f"tesseract TSV extracts 2 words ({len(t_words)})")
+    check(
+        abs(t_words[0].rect[0] - 0.10) < 1e-6 and abs(t_words[1].rect[2] - 0.29) < 1e-6,
+        "tesseract TSV normalises pixel coords",
+    )
+
+    # KCIRCLE_OFFLINE_OCR=off disables fallback cleanly
+    with mock.patch.dict(os.environ, {"KCIRCLE_OFFLINE_OCR": "off"}):
+        check(
+            k_off.run_offline_ocr(scene) == ("", [], ""),
+            "KCIRCLE_OFFLINE_OCR=off disables local OCR",
+        )
+
+    # Engine priority falls back from failing Indra -> working RapidOCR
+    sample_w = [k.TextWord("Fallback", " ", (0.1, 0.2, 0.3, 0.25))]
+    with (
+        mock.patch.object(
+            k_off, "detect_offline_ocr_engines", return_value=["indra", "rapidocr"]
+        ),
+        mock.patch.dict(
+            k_off._RUNNERS,
+            {
+                "indra": mock.MagicMock(side_effect=RuntimeError("no weights")),
+                "rapidocr": mock.MagicMock(return_value=("Fallback", sample_w)),
+            },
+        ),
+    ):
+        txt, wds, eng = k_off.run_offline_ocr(scene, preferred="auto")
+        check(
+            txt == "Fallback" and len(wds) == 1 and eng == "rapidocr",
+            f"auto mode falls back to next working engine ({eng})",
+        )
+
+    # LensWorker falls back to offline OCR when network/LensAPI fails
+    done_hits, fail_hits = [], []
+    with (
+        mock.patch.object(
+            k_off,
+            "run_offline_ocr",
+            return_value=("Offline extracted text", sample_w, "indra"),
+        ),
+        mock.patch("chrome_lens_py.LensAPI", side_effect=OSError("network down")),
+    ):
+        w = k_lens.LensWorker(scene, (0.2, 0.2, 0.5, 0.5), None)
+        w.done.connect(done_hits.append)
+        w.failed.connect(fail_hits.append)
+        w.run()
+    check(
+        len(done_hits) == 1 and not fail_hits,
+        "LensWorker succeeds via offline OCR when offline",
+    )
+    check(
+        bool(done_hits)
+        and done_hits[0].get("ocr_text") == "Offline extracted text"
+        and done_hits[0].get("_offline") is True
+        and "indra" in done_hits[0].get("detected_text_language", ""),
+        "LensWorker tags offline OCR result cleanly",
+    )
+
+    # FullScreenOcrWorker falls back to offline OCR when network is down
+    fs_hits = []
+    with (
+        mock.patch.object(
+            k_off,
+            "run_offline_ocr",
+            return_value=("Fallback", sample_w, "indra"),
+        ),
+        mock.patch("chrome_lens_py.LensAPI", side_effect=OSError("network down")),
+    ):
+        fw = k_lens.FullScreenOcrWorker(scene)
+        fw.wordsReady.connect(fs_hits.append)
+        fw.run()
+    check(
+        len(fs_hits) == 1 and len(fs_hits[0]) == 1 and fs_hits[0][0].text == "Fallback",
+        "FullScreenOcrWorker emits offline word boxes when network is down",
+    )
+
+
 def main():
     # argv[0] is not optional: Chromium aborts with "Argument list is empty"
     # if it cannot find a program name, which takes the whole run down.
@@ -2796,6 +2905,7 @@ def main():
     test_extract_text_words_and_search_url()
     test_overlay_instant_text_selection(scene)
     test_results_drawer_circle_and_wiggle_ux(scene)
+    test_offline_ocr_fallback(scene)
     print(f"\n{checks - len(fails)}/{checks} checks passed")
     if fails:
         print("FAILURES:")

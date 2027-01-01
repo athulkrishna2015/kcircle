@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from PyQt6.QtCore import QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
 
-from . import config
+from . import config, offline_ocr
 
 # QThread objects that are still running. Keeping a reference until finished
 # fires prevents "QThread: Destroyed while thread is running" aborts.
@@ -279,6 +279,17 @@ class LensWorker(QThread):
         except Exception as exc:  # noqa: BLE001
             msg = f"{type(exc).__name__}: {exc}"
             if crop:
+                off_text, _, off_engine = offline_ocr.run_offline_ocr(crop)
+                if off_text:
+                    self.done.emit({
+                        "ocr_text": off_text,
+                        "detected_text_language": f"offline ({off_engine})",
+                        "_crop": crop,
+                        "_barcodes": barcodes,
+                        "_offline": True,
+                        "_online_error": msg,
+                    })
+                    return
                 self.partial.emit({
                     "_crop": crop,
                     "_barcodes": barcodes,
@@ -476,6 +487,14 @@ class FullScreenOcrWorker(QThread):
                 img_size = (im.width, im.height)
         except Exception:  # noqa: BLE001
             img_size = None
+        prefer_offline = (
+            os.environ.get("KCIRCLE_OFFLINE_OCR_FIRST") or ""
+        ).strip().lower() in ("1", "true", "yes")
+        if prefer_offline:
+            _, off_words, _ = offline_ocr.run_offline_ocr(self.shot_path)
+            if off_words:
+                self.wordsReady.emit(off_words)
+                return
         try:
             from chrome_lens_py import LensAPI
 
@@ -491,8 +510,15 @@ class FullScreenOcrWorker(QThread):
 
             res = asyncio.run(_fetch())
             words = extract_text_words(res, img_size=img_size)
-            self.wordsReady.emit(words)
+            if words:
+                self.wordsReady.emit(words)
+                return
         except Exception as exc:  # noqa: BLE001
             if config.logg:
-                config.logg.debug("overlay OCR skipped: %s", exc)
-            self.wordsReady.emit([])
+                config.logg.debug("overlay online OCR unavailable: %s", exc)
+        if not prefer_offline:
+            _, off_words, _ = offline_ocr.run_offline_ocr(self.shot_path)
+            if off_words:
+                self.wordsReady.emit(off_words)
+                return
+        self.wordsReady.emit([])
