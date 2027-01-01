@@ -2560,6 +2560,44 @@ def test_overlay_instant_text_selection(scene: str):
     check(cb.text() == "CopiedWord", "Super+text select copies directly to clipboard")
     check(not t2, "Super+text select does not emit textSelected")
 
+    # Ctrl+C commits the active OCR selection directly to the clipboard.
+    ov2.mousePressEvent(ev(PRESS, pt))
+    copy_cancelled = []
+    ov2.cancelled.connect(lambda: copy_cancelled.append(True))
+    ctrl_c = QKeyEvent(
+        QEvent.Type.KeyPress,
+        Qt.Key.Key_C,
+        Qt.KeyboardModifier.ControlModifier,
+    )
+    ov2.keyPressEvent(ctrl_c)
+    check(cb.text() == "CopiedWord", "Ctrl+C copies active text without opening search")
+    check(bool(copy_cancelled), "text copy dismisses overlay without opening search")
+
+    # Ctrl+C on an in-progress lasso copies a transparent crop, not a search.
+    ov5 = k.SelectionOverlay(scene)
+    ov5.resize(800, 600)
+    shape_cancelled = []
+    shape_picked = []
+    ov5.cancelled.connect(lambda: shape_cancelled.append(True))
+    ov5.picked.connect(lambda *args: shape_picked.append(args))
+    cb.clear()
+    start, end = (100, 100), (260, 240)
+    ov5.mousePressEvent(ev(PRESS, start))
+    ov5.mouseMoveEvent(ev(MOVE, end))
+    ov5.keyPressEvent(
+        QKeyEvent(
+            QEvent.Type.KeyPress,
+            Qt.Key.Key_C,
+            Qt.KeyboardModifier.ControlModifier,
+        )
+    )
+    copied_shape = cb.pixmap()
+    check(not copied_shape.isNull(), "Ctrl+C copies the active shape crop")
+    check(
+        bool(shape_cancelled) and not shape_picked,
+        "shape copy dismisses overlay without search",
+    )
+
     # Holding Shift over text overrides to shape draw instead of text select
     ov3 = k.SelectionOverlay(scene)
     ov3.resize(800, 600)
@@ -2624,6 +2662,18 @@ def test_results_drawer_circle_and_wiggle_ux(scene: str):
             check(
                 p.status.text() == "Selected text",
                 "query_text sets Google Search status",
+            )
+            p.text.setFocus()
+            p._text_select_all.activated.emit()
+            check(
+                p.text.selectedText() == "Circle to Search",
+                "Ctrl+A selects all selectable OCR text",
+            )
+            QApplication.clipboard().setText("sentinel")
+            p._text_copy.activated.emit()
+            check(
+                QApplication.clipboard().text() == "Circle to Search",
+                "Ctrl+C copies selected OCR text",
             )
 
             # Switch to bottom sheet (~1/4 screen height) and verify persistence

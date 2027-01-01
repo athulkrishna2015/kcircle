@@ -1097,6 +1097,74 @@ class SelectionOverlay(QWidget):
             e.accept()
             return
         if (
+            e.key() == Qt.Key.Key_C
+            and e.modifiers() & Qt.KeyboardModifier.ControlModifier
+            and not e.isAutoRepeat()
+        ):
+            if self._text_sel_anchor is not None:
+                text, _bbox = self._selected_text_payload()
+                if text:
+                    QApplication.clipboard().setText(text)
+                    self._text_sel_anchor = None
+                    self._text_sel_end = None
+                    self._tmp_copy = False
+                    self.update()
+                    self.cancelled.emit()
+                    e.accept()
+                    return
+            elif self.origin is not None and self.current is not None:
+                self.current = self._clamp_point(self.current)
+                mode = self._tmp_mode or self.mode
+                if mode == "lasso" and len(self.path) >= 3:
+                    xs = [point.x() for point in self.path]
+                    ys = [point.y() for point in self.path]
+                    bounds = QRect(
+                        min(xs),
+                        min(ys),
+                        max(xs) - min(xs) + 1,
+                        max(ys) - min(ys) + 1,
+                    )
+                    rect = QRectF(bounds.intersected(self.rect()))
+                else:
+                    rect = QRectF(self._shape_rect())
+                if mode in ("ellipse", "circle"):
+                    path = QPainterPath()
+                    path.addEllipse(rect)
+                elif mode == "lasso" and len(self.path) >= 3:
+                    path = QPainterPath(QPointF(self.path[0]))
+                    for point in self.path[1:]:
+                        path.lineTo(QPointF(point))
+                    path.closeSubpath()
+                else:
+                    path = QPainterPath()
+                    path.addRect(rect)
+                image = self.shot.copy(
+                    max(0, rect.toAlignedRect().x()),
+                    max(0, rect.toAlignedRect().y()),
+                    min(self.width(), rect.toAlignedRect().right() + 1)
+                    - max(0, rect.toAlignedRect().x()),
+                    min(self.height(), rect.toAlignedRect().bottom() + 1)
+                    - max(0, rect.toAlignedRect().y()),
+                )
+                if not image.isNull():
+                    masked = QPixmap(image.size())
+                    masked.fill(Qt.GlobalColor.transparent)
+                    painter = QPainter(masked)
+                    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                    offset = rect.toAlignedRect().topLeft()
+                    path.translate(-offset.x(), -offset.y())
+                    painter.setClipPath(path)
+                    painter.drawPixmap(0, 0, image)
+                    painter.end()
+                    QApplication.clipboard().setPixmap(masked)
+                    self._tmp_copy = False
+                    self._reset()
+                    self.cancelled.emit()
+                    e.accept()
+                    return
+            e.accept()
+            return
+        if (
             self.origin is not None
             and not e.isAutoRepeat()
             and e.key()

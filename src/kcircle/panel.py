@@ -386,6 +386,15 @@ class ResultsPanel(QWidget):
             Qt.TextInteractionFlag.TextSelectableByMouse
             | Qt.TextInteractionFlag.TextSelectableByKeyboard
         )
+        self.text.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self._text_select_all = QShortcut(
+            QKeySequence.StandardKey.SelectAll, self.text
+        )
+        self._text_select_all.setContext(Qt.ShortcutContext.WidgetShortcut)
+        self._text_select_all.activated.connect(self._select_all_text)
+        self._text_copy = QShortcut(QKeySequence.StandardKey.Copy, self.text)
+        self._text_copy.setContext(Qt.ShortcutContext.WidgetShortcut)
+        self._text_copy.activated.connect(self._copy_selected_text)
         self.text.setStyleSheet("font-size:13px;")
         tp.addWidget(self.text, 1)
 
@@ -1490,6 +1499,17 @@ class ResultsPanel(QWidget):
     def keyPressEvent(self, e):
         if e.key() == Qt.Key.Key_Escape:
             self.minimize()
+            e.accept()
+            return
+        super().keyPressEvent(e)
+
+    def _copy_selected_text(self):
+        selected = self.text.selectedText()
+        if selected:
+            QApplication.clipboard().setText(selected)
+
+    def _select_all_text(self):
+        self.text.setSelection(0, len(self.text.text()))
 
     def _teardown(self, wait_worker=False):
         if getattr(self, "_torn_down", False):
