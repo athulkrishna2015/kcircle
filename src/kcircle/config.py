@@ -16,7 +16,7 @@ from logging.handlers import RotatingFileHandler
 try:
     __version__ = importlib.metadata.version("kcircle")
 except importlib.metadata.PackageNotFoundError:
-    __version__ = "3.1.0"
+    __version__ = "3.1.1"
 
 try:
     from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
